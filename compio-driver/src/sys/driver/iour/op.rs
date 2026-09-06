@@ -135,7 +135,7 @@ fn push_op_entry(
         OpEntry::Submission128(e) => e,
         OpEntry::Blocking => return Pushed::Blocking,
     };
-    if super::can_submit(iopoll, entry.get_opcode() as _) {
+    if super::can_submit(iopoll, &entry) {
         push_se(entry, extra, user_data, sq)
     } else {
         unsupported(sq)

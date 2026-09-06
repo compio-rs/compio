@@ -713,14 +713,15 @@ impl Drop for Driver {
     }
 }
 
-/// Whether an SQE with opcode `code` may be pushed to the ring.
-pub(super) fn can_submit(iopoll: bool, code: u8) -> bool {
+/// Whether an SQE may be pushed to the ring.
+pub(super) fn can_submit(iopoll: bool, entry: &SEntry) -> bool {
+    let code = entry.get_opcode() as u8;
     // File setup and teardown cannot use a polled ring. Use the existing
     // blocking path, in particular to release the fd owned by Close.
     if iopoll && matches!(code, OpenAt::CODE | Close::CODE) {
         return false;
     }
-    is_op_supported(code)
+    is_op_supported(entry)
 }
 
 fn create_result(result: i32) -> io::Result<usize> {
