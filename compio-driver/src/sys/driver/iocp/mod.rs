@@ -189,7 +189,7 @@ impl Driver {
         } else {
             timeout
         };
-        let result = self.notify.port.poll(timeout).map(|entries| {
+        let result = self.notify.port.poll_normal(timeout).map(|entries| {
             for e in entries {
                 if let Some(e) = Self::create_entry(notify, &mut self.in_flight, &mut self.waits, e)
                 {
@@ -263,8 +263,10 @@ impl CancelOnDrop for Driver {
     const KIND: &'static str = "IOCP";
 
     fn reap_pending(&mut self) -> usize {
-        if let Err(e) = self.drain_for_drop(Duration::ZERO) {
-            warn!("failed to poll IOCP while dropping the driver: {e:?}");
+        match self.drain_for_drop(Duration::ZERO) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
+            Err(e) => warn!("failed to poll IOCP while dropping the driver: {e:?}"),
         }
         self.in_flight.len()
     }
@@ -323,6 +325,9 @@ impl Notify {
         self.awake.reset()
     }
 }
+
+#[cfg(all(test, not(feature = "iocp-global")))]
+mod tests;
 
 impl Wake for Notify {
     fn wake(self: Arc<Self>) {

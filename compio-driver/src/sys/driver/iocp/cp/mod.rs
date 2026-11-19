@@ -57,6 +57,10 @@ struct CompletionPort {
 
 impl CompletionPort {
     pub const DEFAULT_CAPACITY: usize = 1024;
+    // Number of completions requested by `poll_normal` with a zero timeout.
+    // NtRemoveIoCompletionEx uses stack storage for 16 entries and allocates
+    // for larger requests: https://ntdoc.m417z.com/ntremoveiocompletionex
+    pub const IMMEDIATE_CAPACITY: usize = 16;
 
     pub fn new() -> io::Result<Self> {
         let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
@@ -141,7 +145,31 @@ impl CompletionPort {
         timeout: Option<Duration>,
         current_driver: Option<RawFd>,
     ) -> io::Result<impl Iterator<Item = RawEntry>> {
-        let mut entries = Vec::with_capacity(Self::DEFAULT_CAPACITY);
+        self.poll_with_capacity(timeout, current_driver, Self::DEFAULT_CAPACITY)
+    }
+
+    // The poll for `Driver::poll`. It runs on each turn of the event loop, so
+    // a zero timeout requests only `IMMEDIATE_CAPACITY` completions.
+    pub fn poll_normal(
+        &self,
+        timeout: Option<Duration>,
+        current_driver: Option<RawFd>,
+    ) -> io::Result<impl Iterator<Item = RawEntry>> {
+        let capacity = if timeout == Some(Duration::ZERO) {
+            Self::IMMEDIATE_CAPACITY
+        } else {
+            Self::DEFAULT_CAPACITY
+        };
+        self.poll_with_capacity(timeout, current_driver, capacity)
+    }
+
+    fn poll_with_capacity(
+        &self,
+        timeout: Option<Duration>,
+        current_driver: Option<RawFd>,
+        capacity: usize,
+    ) -> io::Result<impl Iterator<Item = RawEntry>> {
+        let mut entries = Vec::with_capacity(capacity);
         let len = match self.poll_raw(timeout, entries.spare_capacity_mut()) {
             Ok(len) => len,
             Err(e) if e.raw_os_error() == Some(ERROR_NETNAME_DELETED as _) => 0,
