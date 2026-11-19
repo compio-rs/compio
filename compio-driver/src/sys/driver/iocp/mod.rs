@@ -234,22 +234,32 @@ impl Driver {
     fn drain_for_drop(&mut self, timeout: Duration) -> io::Result<()> {
         let notify = &self.notify.overlapped as *const Overlapped;
 
-        let entries = self.notify.port.poll(Some(timeout))?;
-
-        for entry in entries {
-            let optr = entry.overlapped;
-            if optr.cast_const() == notify {
-                continue;
+        loop {
+            let entries = self.notify.port.poll(Some(timeout))?;
+            // In per-thread IOCP, a whole batch can be forwarded to other
+            // drivers. Use the upper bound to keep draining for local
+            // completions.
+            if entries.size_hint().1 == Some(0) {
+                return Ok(());
             }
 
-            if self.in_flight.remove(&optr) {
-                drop(unsafe { ErasedKey::from_optr(optr) });
-            } else {
-                trace!("ignore untracked completion while dropping the driver");
+            for entry in entries {
+                let optr = entry.overlapped;
+                if optr.cast_const() == notify {
+                    continue;
+                }
+
+                if self.in_flight.remove(&optr) {
+                    drop(unsafe { ErasedKey::from_optr(optr) });
+                } else {
+                    trace!("ignore untracked completion while dropping the driver");
+                }
+            }
+
+            if !timeout.is_zero() || self.in_flight.is_empty() {
+                return Ok(());
             }
         }
-
-        Ok(())
     }
 }
 

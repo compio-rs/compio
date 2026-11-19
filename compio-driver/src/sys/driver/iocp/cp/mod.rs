@@ -56,7 +56,9 @@ struct CompletionPort {
 }
 
 impl CompletionPort {
-    pub const DEFAULT_CAPACITY: usize = 1024;
+    // NtRemoveIoCompletionEx uses stack storage for 16 entries and allocates
+    // for larger requests: https://ntdoc.m417z.com/ntremoveiocompletionex
+    pub const DEFAULT_CAPACITY: usize = 16;
 
     pub fn new() -> io::Result<Self> {
         let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
