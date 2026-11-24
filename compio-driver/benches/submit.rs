@@ -3,7 +3,6 @@
 //! A NOP has no fd (no `fget`/`fput`, no fsnotify) and completes inline, so
 //! what's measured is compio's own submission and completion path.
 
-#[cfg(io_uring)]
 mod imp {
     use compio_buf::BufResult;
     use compio_driver::{IourOpCode, Key, OpEntry, Proactor, PushEntry};
