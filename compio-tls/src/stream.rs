@@ -1,5 +1,7 @@
 use std::{
     borrow::Cow,
+    error::Error,
+    fmt::Display,
     io,
     pin::Pin,
     task::{Context, Poll},
@@ -75,6 +77,30 @@ where
     /// Returns the negotiated ALPN protocol.
     pub fn negotiated_alpn(&self) -> Option<Cow<'_, [u8]>> {
         self.0.negotiated_alpn()
+    }
+
+    /// expose the client TlsStream
+    #[cfg(feature = "rustls")]
+    pub fn get_ref_as_rustls_client(&self) -> Option<&futures_rustls::client::TlsStream<S>> {
+        match &self.0 {
+            TlsStreamInner::Rustls(tls_stream) => match tls_stream {
+                futures_rustls::TlsStream::Client(tls_stream) => Some(tls_stream),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// expose the server TlsStream
+    #[cfg(feature = "rustls")]
+    pub fn get_ref_as_rustls_server(&self) -> Option<&futures_rustls::server::TlsStream<S>> {
+        match &self.0 {
+            TlsStreamInner::Rustls(tls_stream) => match tls_stream {
+                futures_rustls::TlsStream::Server(tls_stream) => Some(tls_stream),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 }
 
