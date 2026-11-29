@@ -26,15 +26,9 @@ cfg_select! {
 use flume::{Receiver, Sender};
 use io_uring::{
     EnterFlags, IoUring,
-<<<<<<< HEAD
     cqueue::{more, notif},
-    opcode::{AsyncCancel, PollAdd},
-    types::{Fd, SubmitArgs, Timespec},
-=======
-    cqueue::more,
     opcode::{AsyncCancel, AsyncCancel2, PollAdd},
     types::{CancelBuilder, Fd, SubmitArgs, Timespec},
->>>>>>> origin/master
 };
 use linux_raw_sys::io_uring::IORING_NOTIF_USAGE_ZC_COPIED;
 use slotmap::{DefaultKey, SlotMap};
@@ -317,27 +311,29 @@ impl Driver {
                     }
                 }
                 _ => {
-                    let flags = entry.flags();
-                    if more(flags) {
+                    if more(entry.flags()) {
                         let key = unsafe { BorrowedKey::from_raw(user_data as _) };
                         let mut key = key.borrow();
-                        let mut extra: crate::sys::Extra = IourExtra::new().into();
-                        extra.set_flags(flags);
-                        #[cfg(feature = "io-uring-cqe32")]
-                        extra.set_big_cqe(*entry.big_cqe());
+                        let mut extra = IourExtra::new();
+                        let res = complete_cqe(&entry, &mut extra);
                         unsafe {
-                            key.carrier
-                                .push_multishot(create_result(entry.result()), extra);
+                            key.carrier.push_multishot(res, extra.into());
                         }
                         if mode == CompletionMode::Poll {
                             key.wake_by_ref();
                         }
                     } else {
-                        let entry = create_entry(entry);
-                        let owned = Self::remove_in_flight(&mut self.in_flight, &entry.key, mode);
+                        let key = unsafe { ErasedKey::from_raw(user_data as _) };
+                        let owned = Self::remove_in_flight(&mut self.in_flight, &key, mode);
                         match mode {
-                            CompletionMode::Poll => entry.notify(),
-                            CompletionMode::Drop => Self::release_on_drop(entry, owned),
+                            CompletionMode::Poll => {
+                                let res = {
+                                    let mut op = key.borrow();
+                                    complete_cqe(&entry, op.extra_mut().as_iour_mut())
+                                };
+                                key.set_result(res);
+                            }
+                            CompletionMode::Drop => Self::release_on_drop(key, owned),
                         }
                     }
                 }
@@ -550,8 +546,7 @@ impl Driver {
     }
 
     /// Release a terminal completion during shutdown, without waking anything.
-    fn release_on_drop(entry: Entry, owned: bool) {
-        let key = entry.into_key();
+    fn release_on_drop(key: ErasedKey, owned: bool) {
         if owned {
             drop(key);
         } else {
@@ -650,30 +645,27 @@ impl Drop for Driver {
     }
 }
 
-fn create_entry(cq_entry: CEntry) -> Entry {
+fn complete_cqe(cq_entry: &CEntry, extra: &mut IourExtra) -> io::Result<usize> {
     let flags = cq_entry.flags();
-    let mut result = cq_entry.result();
-    // A zerocopy notification carries no errno: with
-    // `IORING_SEND_ZC_REPORT_USAGE` the kernel sets
-    // `IORING_NOTIF_USAGE_ZC_COPIED` (`1 << 31`) in its `res` when the data
-    // was copied, and nothing else.
-    let zc_copied = notif(flags) && (result & ZC_COPIED) != 0;
-    if zc_copied {
-        result &= !ZC_COPIED;
-    }
-    let result = create_result(result);
-    let key = unsafe { ErasedKey::from_raw(cq_entry.user_data() as _) };
-    let mut entry = Entry::new(key, result);
-    entry.set_flags(flags);
-    entry.set_zc_copied(zc_copied);
-    #[cfg(feature = "io-uring-cqe32")]
-    entry.set_big_cqe(*cq_entry.big_cqe());
-
-    entry
+    let result = cq_entry.result();
+    let (result, zc_copied) = if notif(flags) {
+        // A zerocopy notification carries usage flags in `res` rather than an
+        // errno: `IORING_NOTIF_USAGE_ZC_COPIED` (`1 << 31`) is set when the
+        // kernel copied the data for `IORING_SEND_ZC_REPORT_USAGE`.
+        let raw = result as u32;
+        let copied = (raw & IORING_NOTIF_USAGE_ZC_COPIED) != 0;
+        (Ok((raw & !IORING_NOTIF_USAGE_ZC_COPIED) as usize), copied)
+    } else {
+        (create_result(result), false)
+    };
+    extra.set_cqe(
+        flags,
+        zc_copied,
+        #[cfg(feature = "io-uring-cqe32")]
+        *cq_entry.big_cqe(),
+    );
+    result
 }
-
-/// `IORING_NOTIF_USAGE_ZC_COPIED`, as a bit of the CQE's `res`.
-const ZC_COPIED: i32 = IORING_NOTIF_USAGE_ZC_COPIED as i32;
 
 fn create_result(result: i32) -> io::Result<usize> {
     if result < 0 {

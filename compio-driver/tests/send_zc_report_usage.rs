@@ -18,9 +18,7 @@ const PAYLOAD: &[u8; 12] = b"Hello world!";
 
 struct SendZcReportUsage {
     stream: TcpStream,
-    sent: Option<io::Result<usize>>,
-    notification: Option<bool>,
-    copied: Option<bool>,
+    res: Option<BufResult<usize, Extra>>,
 }
 
 unsafe impl IourOpCode for SendZcReportUsage {
@@ -41,17 +39,17 @@ unsafe impl IourOpCode for SendZcReportUsage {
         Err(io::ErrorKind::Unsupported.into())
     }
 
-    unsafe fn set_result(&mut self, _: &mut Self::Control, _: &io::Result<usize>, extra: &Extra) {
-        self.notification = Some(extra.is_notification().unwrap());
-        self.copied = Some(extra.zc_copied().unwrap());
-    }
-
-    unsafe fn push_multishot(&mut self, _: &mut Self::Control, res: io::Result<usize>, _: Extra) {
-        self.sent = Some(res);
+    unsafe fn push_multishot(
+        &mut self,
+        _: &mut Self::Control,
+        res: io::Result<usize>,
+        extra: Extra,
+    ) {
+        self.res = Some(BufResult(res, extra));
     }
 
     fn pop_multishot(&mut self, _: &mut Self::Control) -> Option<BufResult<usize, Extra>> {
-        None
+        self.res.take()
     }
 }
 
@@ -89,32 +87,37 @@ fn send_zc_report_usage() {
 
     let op = SendZcReportUsage {
         stream: TcpStream::connect(addr).unwrap(),
-        sent: None,
-        notification: None,
-        copied: None,
+        res: None,
     };
-    let BufResult(res, op) = match driver.push(op) {
-        PushEntry::Ready(res) => res,
+    let mut sent = None;
+    let (BufResult(notif_res, _), notif_extra) = match driver.push(op) {
+        PushEntry::Ready(res) => (res, driver.default_extra()),
         PushEntry::Pending(mut key) => loop {
             driver.poll(None).unwrap();
-            match driver.pop(key) {
+            if let Some(res) = driver.pop_multishot(&key) {
+                sent = Some(res);
+            }
+            match driver.pop_with_extra(key) {
                 PushEntry::Pending(k) => key = k,
                 PushEntry::Ready(res) => break res,
             }
         },
     };
 
-    let Some(sent) = op.sent else {
+    let Some(BufResult(sent_res, sent_extra)) = sent else {
         // Without a notification, the kernel rejected the send: `SendZc` needs
         // Linux 6.0 and `IORING_SEND_ZC_REPORT_USAGE` needs Linux 6.2.
-        eprintln!("zerocopy send with usage report is unsupported ({res:?}), skipping test");
+        eprintln!("zerocopy send with usage report is unsupported ({notif_res:?}), skipping test");
         return;
     };
-    assert_eq!(sent.unwrap(), PAYLOAD.len());
-    assert_eq!(op.notification, Some(true));
-    assert_eq!(res.unwrap(), 0);
+    assert_eq!(sent_res.unwrap(), PAYLOAD.len());
+    assert!(!sent_extra.is_notification().unwrap());
+    assert!(!sent_extra.zc_copied().unwrap());
+
+    assert_eq!(notif_res.unwrap(), 0);
+    assert!(notif_extra.is_notification().unwrap());
     // Loopback never sends in place, so the kernel always reports a copy.
-    assert_eq!(op.copied, Some(true));
+    assert!(notif_extra.zc_copied().unwrap());
 
     if let Err(e) = handle.join() {
         std::panic::resume_unwind(e)

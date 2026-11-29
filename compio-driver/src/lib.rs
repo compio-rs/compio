@@ -476,14 +476,6 @@ impl AsRawFd for Proactor {
 pub(crate) struct Entry {
     key: ErasedKey,
     result: io::Result<usize>,
-
-    #[cfg(io_uring)]
-    flags: u32,
-    /// A zerocopy notification reports that the kernel copied the data.
-    #[cfg(io_uring)]
-    zc_copied: bool,
-    #[cfg(all(io_uring, feature = "io-uring-cqe32"))]
-    big_cqe: [u64; 2],
 }
 
 unsafe impl Send for Entry {}
@@ -491,21 +483,7 @@ unsafe impl Sync for Entry {}
 
 impl Entry {
     pub(crate) fn new(key: ErasedKey, result: io::Result<usize>) -> Self {
-        #[cfg(not(io_uring))]
-        {
-            Self { key, result }
-        }
-        #[cfg(io_uring)]
-        {
-            Self {
-                key,
-                result,
-                flags: 0,
-                zc_copied: false,
-                #[cfg(feature = "io-uring-cqe32")]
-                big_cqe: [0; 2],
-            }
-        }
+        Self { key, result }
     }
 
     #[allow(dead_code)]
@@ -518,36 +496,7 @@ impl Entry {
         self.key
     }
 
-    #[cfg(io_uring)]
-    pub fn flags(&self) -> u32 {
-        self.flags
-    }
-
-    #[cfg(io_uring)]
-    pub(crate) fn set_flags(&mut self, flags: u32) {
-        self.flags = flags;
-    }
-
-    #[cfg(io_uring)]
-    pub(crate) fn set_zc_copied(&mut self, zc_copied: bool) {
-        self.zc_copied = zc_copied;
-    }
-
-    #[cfg(all(io_uring, feature = "io-uring-cqe32"))]
-    pub(crate) fn set_big_cqe(&mut self, big_cqe: [u64; 2]) {
-        self.big_cqe = big_cqe;
-    }
-
     pub fn notify(self) {
-        #[cfg(io_uring)]
-        {
-            let mut op = self.key.borrow();
-            let extra = op.extra_mut();
-            extra.set_flags(self.flags());
-            extra.set_zc_copied(self.zc_copied);
-            #[cfg(feature = "io-uring-cqe32")]
-            extra.set_big_cqe(self.big_cqe);
-        }
         self.key.set_result(self.result);
     }
 }

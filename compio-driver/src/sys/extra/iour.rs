@@ -66,6 +66,20 @@ impl Extra {
         self.sqe_flags
     }
 
+    pub fn set_cqe(
+        &mut self,
+        flags: u32,
+        zc_copied: bool,
+        #[cfg(feature = "io-uring-cqe32")] big_cqe: [u64; 2],
+    ) {
+        self.cqe_flags = flags;
+        self.zc_copied = zc_copied;
+        #[cfg(feature = "io-uring-cqe32")]
+        {
+            self.big_cqe = big_cqe;
+        }
+    }
+
     pub fn buffer_id(&self) -> Option<u16> {
         io_uring::cqueue::buffer_select(self.cqe_flags)
     }
@@ -119,24 +133,5 @@ impl crate::sys::Extra {
     pub(in crate::sys) fn as_iour_mut(&mut self) -> &mut Extra {
         self.try_as_iour_mut()
             .expect("Current driver is not `io_uring`")
-    }
-
-    pub(crate) fn set_flags(&mut self, flag: u32) {
-        if let Some(extra) = self.try_as_iour_mut() {
-            extra.cqe_flags = flag;
-        }
-    }
-
-    pub(crate) fn set_zc_copied(&mut self, zc_copied: bool) {
-        if let Some(extra) = self.try_as_iour_mut() {
-            extra.zc_copied = zc_copied;
-        }
-    }
-
-    #[cfg(feature = "io-uring-cqe32")]
-    pub(crate) fn set_big_cqe(&mut self, big_cqe: [u64; 2]) {
-        if let Some(extra) = self.try_as_iour_mut() {
-            extra.big_cqe = big_cqe;
-        }
     }
 }
