@@ -9,6 +9,9 @@ pub(in crate::sys) struct Extra {
     /// `IORING_NOTIF_USAGE_ZC_COPIED` was set in the `res` of this
     /// notification.
     zc_copied: bool,
+    /// The second half of a 32-byte CQE.
+    #[cfg(feature = "io-uring-cqe32")]
+    big_cqe: [u64; 2],
     personality: Option<u16>,
     /// Slot of this op inside the `in_flight` map of the `io_uring` driver,
     /// set while the op is in flight.
@@ -23,6 +26,8 @@ impl Extra {
             sqe_flags: Flags::empty(),
             cqe_flags: 0,
             zc_copied: false,
+            #[cfg(feature = "io-uring-cqe32")]
+            big_cqe: [0; 2],
             personality: None,
             in_flight: None,
         }
@@ -76,6 +81,16 @@ impl Extra {
     pub fn zc_copied(&self) -> bool {
         self.zc_copied
     }
+
+    #[cfg(feature = "io-uring-cqe32")]
+    pub fn big_cqe(&self) -> Option<[u64; 2]> {
+        Some(self.big_cqe)
+    }
+
+    #[cfg(not(feature = "io-uring-cqe32"))]
+    pub fn big_cqe(&self) -> Option<[u64; 2]> {
+        None
+    }
 }
 
 #[allow(dead_code)]
@@ -115,6 +130,13 @@ impl crate::sys::Extra {
     pub(crate) fn set_zc_copied(&mut self, zc_copied: bool) {
         if let Some(extra) = self.try_as_iour_mut() {
             extra.zc_copied = zc_copied;
+        }
+    }
+
+    #[cfg(feature = "io-uring-cqe32")]
+    pub(crate) fn set_big_cqe(&mut self, big_cqe: [u64; 2]) {
+        if let Some(extra) = self.try_as_iour_mut() {
+            extra.big_cqe = big_cqe;
         }
     }
 }
