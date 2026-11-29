@@ -176,13 +176,7 @@ impl Driver {
         // tracked in `in_flight`.
         in_flight.remove(&optr);
 
-        let key = unsafe { ErasedKey::from_optr(optr) };
-        let result = entry.result.map_err(|error| unsafe {
-            key.borrow()
-                .carrier
-                .completion_error(optr.cast_const().cast(), error)
-        });
-        let entry = Entry::new(key, result);
+        let entry = Entry::new(unsafe { ErasedKey::from_optr(optr) }, entry.result);
 
         // if there's no wait, just return the entry
         let Some(w) = waits.remove(&entry.user_data()) else {
