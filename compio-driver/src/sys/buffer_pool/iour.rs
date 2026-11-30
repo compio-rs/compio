@@ -69,16 +69,20 @@ impl BufControl {
             .expect("mmap failed")
             .cast::<BufRingEntry>();
 
-        let mut this = Self { ptr, len, size };
-
-        unsafe {
+        if let Err(e) = unsafe {
             driver.inner().submitter().register_buf_ring_with_flags(
                 ptr.addr().get() as u64,
                 len.get(),
                 Self::BUF_GROUP,
                 flags,
             )
-        }?;
+        } {
+            // SAFETY: The map was not registered.
+            unsafe { munmap(ptr.cast().as_ptr(), size) }?;
+            return Err(e);
+        }
+
+        let mut this = Self { ptr, len, size };
 
         for (id, buf) in bufs.iter().enumerate() {
             let ptr = buf.expect("Cannot initialize with null bufs");
