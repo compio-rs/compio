@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0-beta.3](https://github.com/compio-rs/compio/compare/v0.20.0-beta.2...v0.20.0-beta.3) - 2026-12-02
+
+### Other
+
+- updated the following local packages: compio-compat, compio-signal, compio-term
+
 ## [0.20.0-beta.2](https://github.com/compio-rs/compio/compare/v0.20.0-beta.1...v0.20.0-beta.2) - 2026-11-29
 
 ### Added
