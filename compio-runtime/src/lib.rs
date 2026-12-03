@@ -23,6 +23,7 @@
 
 mod affinity;
 mod attacher;
+mod buffer_pool;
 mod cancel;
 mod future;
 mod waker;
@@ -46,7 +47,7 @@ use std::{
 
 use compio_buf::{BufResult, IntoInner};
 use compio_driver::{AsRawFd, DriverType, OpCode, Proactor, ProactorBuilder, RawFd, op::Asyncify};
-pub use compio_driver::{BufferPool, ErrorExt};
+pub use compio_driver::{BufferGroupId, BufferPool, BufferPoolConfig, ErrorExt};
 use compio_executor::{Executor, ExecutorConfig};
 pub use compio_executor::{JoinError, JoinHandle, ResumeUnwind, SpawnMeta, console};
 use compio_log::{debug, instrument};
@@ -54,7 +55,7 @@ use compio_log::{debug, instrument};
 use crate::affinity::bind_to_cpu_set;
 #[cfg(feature = "time")]
 use crate::time::TimerRuntime;
-pub use crate::{attacher::*, cancel::CancelToken, future::*};
+pub use crate::{attacher::*, buffer_pool::*, cancel::CancelToken, future::*};
 
 scoped_tls::scoped_thread_local!(static CURRENT_RUNTIME: Runtime);
 
@@ -375,12 +376,17 @@ impl Runtime {
         self.timer_runtime.borrow_mut().wake();
     }
 
-    /// Get buffer pool of the runtime.
+    /// Get the default buffer pool of the runtime.
     ///
     /// This will lazily initialize the pool at the first time it's accessed,
     /// and future access to the pool will be cheap and infallible.
     pub fn buffer_pool(&self) -> io::Result<BufferPool> {
         self.driver.borrow_mut().buffer_pool()
+    }
+
+    /// Access the [`BufferGroup`] managing buffer pools on this runtime.
+    pub fn buffer_group(&self) -> BufferGroup {
+        BufferGroup::new(self.driver.clone())
     }
 
     /// Register file descriptors for fixed-file operations.
