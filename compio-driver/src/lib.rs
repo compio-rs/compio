@@ -47,10 +47,13 @@ mod cancel;
 pub use cancel::*;
 
 mod buffer_pool;
-pub use buffer_pool::{BoxAllocator, BufferAllocator, BufferPool, BufferRef};
+pub use buffer_pool::{
+    BoxAllocator, BufferAllocator, BufferGroup, BufferGroupId, BufferPool, BufferPoolConfig,
+    BufferRef,
+};
 
 use crate::{
-    buffer_pool::{BufferAlloc, BufferPoolRoot},
+    buffer_pool::{BufferAlloc, BufferGroupState},
     key::ErasedKey,
     panic::resume_unwind_io,
     sys::op::OpCodeFlag,
@@ -100,50 +103,12 @@ impl<K, R> PushEntry<K, R> {
 /// It owns the operations to keep the driver safe.
 pub struct Proactor {
     driver: Driver,
-    buffer_pool: BufferPoolState,
-}
-
-enum BufferPoolState {
-    Uninit {
-        allocator: BufferAlloc,
-        num_of_bufs: u16,
-        buffer_len: usize,
-        flags: u16,
-    },
-    Init(BufferPoolRoot),
-}
-
-impl BufferPoolState {
-    fn get(&mut self, driver: &mut Driver) -> io::Result<BufferPool> {
-        loop {
-            match self {
-                BufferPoolState::Uninit {
-                    allocator,
-                    num_of_bufs,
-                    buffer_len,
-                    flags,
-                } => {
-                    *self = BufferPoolState::Init(BufferPoolRoot::new(
-                        driver,
-                        *allocator,
-                        *num_of_bufs,
-                        *buffer_len,
-                        *flags,
-                    )?);
-                }
-                BufferPoolState::Init(root) => return Ok(root.get_pool()),
-            }
-        }
-    }
+    buffer_group: BufferGroupState,
 }
 
 impl Drop for Proactor {
     fn drop(&mut self) {
-        let BufferPoolState::Init(buffer_pool) = &mut self.buffer_pool else {
-            return;
-        };
-        debug_assert!(buffer_pool.is_unique()); // Just in case. Shouldn't happen
-        _ = unsafe { buffer_pool.release(&mut self.driver) };
+        self.buffer_group.release_all(&mut self.driver);
     }
 }
 
@@ -162,14 +127,15 @@ impl Proactor {
     }
 
     fn with_builder(builder: &ProactorBuilder) -> io::Result<Self> {
+        let default_config = BufferPoolConfig {
+            size: builder.buffer_pool_size,
+            buffer_len: builder.buffer_pool_buffer_len,
+            flags: builder.buffer_pool_flag,
+            allocator: builder.buffer_pool_allocator,
+        };
         Ok(Self {
             driver: Driver::new(builder)?,
-            buffer_pool: BufferPoolState::Uninit {
-                allocator: builder.buffer_pool_allocator,
-                num_of_bufs: builder.buffer_pool_size,
-                buffer_len: builder.buffer_pool_buffer_len,
-                flags: builder.buffer_pool_flag,
-            },
+            buffer_group: BufferGroupState::new(default_config),
         })
     }
 
@@ -453,12 +419,17 @@ impl Proactor {
         Err(unsupported(personality))
     }
 
-    /// Get the buffer pool of the driver.
+    /// Get the default buffer pool of the driver.
     ///
     /// This will lazily initialize the pool at the first time it's accessed,
     /// and future access to the pool will be cheap and infallible.
     pub fn buffer_pool(&mut self) -> io::Result<BufferPool> {
-        self.buffer_pool.get(&mut self.driver)
+        self.buffer_group().default_pool()
+    }
+
+    /// Access the [`BufferGroup`] managing buffer pools on this proactor.
+    pub fn buffer_group(&mut self) -> BufferGroup<'_> {
+        BufferGroup::new(&mut self.driver, &mut self.buffer_group)
     }
 }
 
@@ -867,6 +838,15 @@ impl ProactorBuilder {
     /// [a bug related to FSRM]: https://bugs.launchpad.net/ubuntu/+source/glibc/+bug/2030515
     pub fn buffer_pool_allocator<A: BufferAllocator>(&mut self) -> &mut Self {
         self.buffer_pool_allocator = BufferAlloc::new::<A>();
+        self
+    }
+
+    /// Configure the default buffer pool with a [`BufferPoolConfig`].
+    pub fn buffer_pool_config(&mut self, config: BufferPoolConfig) -> &mut Self {
+        self.buffer_pool_size = config.size;
+        self.buffer_pool_flag = config.flags;
+        self.buffer_pool_buffer_len = config.buffer_len;
+        self.buffer_pool_allocator = config.allocator;
         self
     }
 

@@ -6,7 +6,7 @@ use std::{
 
 use compio_buf::{BufResult, IoBuf, IoBufMut, IoVectoredBuf, IoVectoredBufMut};
 use compio_driver::{
-    BufferRef, impl_raw_fd,
+    BufferPool, BufferRef, impl_raw_fd,
     op::{RecvFlags, RecvFromMultiResult, RecvMsgMultiResult},
 };
 use compio_io::ancillary::ReturnFlags;
@@ -211,12 +211,32 @@ impl UdpSocket {
         self.inner.recv_vectored(buffer, RecvFlags::empty()).await
     }
 
+    /// Pair this socket with a custom [`BufferPool`] for managed/multishot
+    /// receive operations.
+    pub fn with_buffer_pool(&self, pool: &BufferPool) -> UdpSocketWithPool<'_> {
+        UdpSocketWithPool {
+            socket: self,
+            pool: pool.clone(),
+        }
+    }
+
     /// Read some bytes from this source and return a [`BufferRef`].
     ///
     /// If `len` == 0, will use buffer pool's inner buffer size as the max len;
     /// if `len` > 0, `min(len, inner buffer size)` will be the read max len.
     pub async fn recv_managed(&self, len: usize) -> io::Result<Option<BufferRef>> {
         self.inner.recv_managed(len, RecvFlags::empty()).await
+    }
+
+    /// Same as [`UdpSocket::recv_managed`], using a custom [`BufferPool`].
+    pub async fn recv_managed_with_pool(
+        &self,
+        pool: &BufferPool,
+        len: usize,
+    ) -> io::Result<Option<BufferRef>> {
+        self.inner
+            .recv_managed_with_pool(pool, len, RecvFlags::empty())
+            .await
     }
 
     /// Read some bytes from this source and return a stream of [`BufferRef`]s.
@@ -226,6 +246,16 @@ impl UdpSocket {
     /// the read max len of each buffer.
     pub fn recv_multi(&self, len: usize) -> impl Stream<Item = io::Result<BufferRef>> {
         self.inner.recv_multi(len, RecvFlags::empty())
+    }
+
+    /// Same as [`UdpSocket::recv_multi`], using a custom [`BufferPool`].
+    pub fn recv_multi_with_pool(
+        &self,
+        pool: &BufferPool,
+        len: usize,
+    ) -> impl Stream<Item = io::Result<BufferRef>> + use<> {
+        self.inner
+            .recv_multi_with_pool(pool, len, RecvFlags::empty())
     }
 
     /// Sends some data to the socket from the buffer, returning the original
@@ -299,10 +329,42 @@ impl UdpSocket {
         Ok(ret)
     }
 
+    /// Same as [`UdpSocket::recv_from_managed`], using a custom [`BufferPool`].
+    pub async fn recv_from_managed_with_pool(
+        &self,
+        pool: &BufferPool,
+        len: usize,
+    ) -> io::Result<Option<(BufferRef, SocketAddr)>> {
+        let res = self
+            .inner
+            .recv_from_managed_with_pool(pool, len, RecvFlags::empty())
+            .await?;
+        let ret = match res {
+            Some((buffer, addr)) => {
+                let addr = addr
+                    .expect("should have addr")
+                    .as_socket()
+                    .expect("should be SocketAddr");
+                Some((buffer, addr))
+            }
+            None => None,
+        };
+        Ok(ret)
+    }
+
     /// Read some bytes from this source and the runtime's buffer pool and
     /// return a stream of [`RecvFromMultiResult`].
     pub fn recv_from_multi(&self) -> impl Stream<Item = io::Result<RecvFromMultiResult>> {
         self.inner.recv_from_multi(RecvFlags::empty())
+    }
+
+    /// Same as [`UdpSocket::recv_from_multi`], using a custom [`BufferPool`].
+    pub fn recv_from_multi_with_pool(
+        &self,
+        pool: &BufferPool,
+    ) -> impl Stream<Item = io::Result<RecvFromMultiResult>> + use<> {
+        self.inner
+            .recv_from_multi_with_pool(pool, RecvFlags::empty())
     }
 
     /// Receives a single datagram message and ancillary data on the socket. On
@@ -373,6 +435,30 @@ impl UdpSocket {
         Ok(ret)
     }
 
+    /// Same as [`UdpSocket::recv_msg_managed`], using a custom [`BufferPool`].
+    pub async fn recv_msg_managed_with_pool<C: IoBufMut>(
+        &self,
+        pool: &BufferPool,
+        len: usize,
+        control: C,
+    ) -> io::Result<Option<(BufferRef, C, SocketAddr, ReturnFlags)>> {
+        let res = self
+            .inner
+            .recv_msg_managed_with_pool(pool, len, control, RecvFlags::empty())
+            .await?;
+        let ret = match res {
+            Some((buffer, control, addr, flags)) => {
+                let addr = addr
+                    .expect("should have addr")
+                    .as_socket()
+                    .expect("should be SocketAddr");
+                Some((buffer, control, addr, flags))
+            }
+            None => None,
+        };
+        Ok(ret)
+    }
+
     /// Receives multiple single datagram messages and ancillary data on the
     /// socket from the runtime's buffer pool.
     pub fn recv_msg_multi(
@@ -380,6 +466,16 @@ impl UdpSocket {
         control_len: usize,
     ) -> impl Stream<Item = io::Result<RecvMsgMultiResult>> {
         self.inner.recv_msg_multi(control_len, RecvFlags::empty())
+    }
+
+    /// Same as [`UdpSocket::recv_msg_multi`], using a custom [`BufferPool`].
+    pub fn recv_msg_multi_with_pool(
+        &self,
+        pool: &BufferPool,
+        control_len: usize,
+    ) -> impl Stream<Item = io::Result<RecvMsgMultiResult>> + use<> {
+        self.inner
+            .recv_msg_multi_with_pool(pool, control_len, RecvFlags::empty())
     }
 
     /// Sends data on the socket to the given address. On success, returns the
@@ -833,6 +929,71 @@ impl UdpSocket {
     /// [`push_gso_segment_size`]: crate::push_gso_segment_size
     pub fn max_gso_segments(&self) -> usize {
         crate::offload::max_gso_segments(&self.inner)
+    }
+}
+
+/// A [`UdpSocket`] bound to a custom [`BufferPool`].
+#[derive(Debug, Clone)]
+pub struct UdpSocketWithPool<'a> {
+    socket: &'a UdpSocket,
+    pool: BufferPool,
+}
+
+impl<'a> UdpSocketWithPool<'a> {
+    /// Reference the underlying [`UdpSocket`].
+    pub fn socket(&self) -> &'a UdpSocket {
+        self.socket
+    }
+
+    /// Reference the bound [`BufferPool`].
+    pub fn buffer_pool(&self) -> &BufferPool {
+        &self.pool
+    }
+
+    /// Same as [`UdpSocket::recv_managed`], using the bound [`BufferPool`].
+    pub async fn recv_managed(&self, len: usize) -> io::Result<Option<BufferRef>> {
+        self.socket.recv_managed_with_pool(&self.pool, len).await
+    }
+
+    /// Same as [`UdpSocket::recv_multi`], using the bound [`BufferPool`].
+    pub fn recv_multi(&self, len: usize) -> impl Stream<Item = io::Result<BufferRef>> + use<> {
+        self.socket.recv_multi_with_pool(&self.pool, len)
+    }
+
+    /// Same as [`UdpSocket::recv_from_managed`], using the bound
+    /// [`BufferPool`].
+    pub async fn recv_from_managed(
+        &self,
+        len: usize,
+    ) -> io::Result<Option<(BufferRef, SocketAddr)>> {
+        self.socket
+            .recv_from_managed_with_pool(&self.pool, len)
+            .await
+    }
+
+    /// Same as [`UdpSocket::recv_from_multi`], using the bound [`BufferPool`].
+    pub fn recv_from_multi(&self) -> impl Stream<Item = io::Result<RecvFromMultiResult>> + use<> {
+        self.socket.recv_from_multi_with_pool(&self.pool)
+    }
+
+    /// Same as [`UdpSocket::recv_msg_managed`], using the bound [`BufferPool`].
+    pub async fn recv_msg_managed<C: IoBufMut>(
+        &self,
+        len: usize,
+        control: C,
+    ) -> io::Result<Option<(BufferRef, C, SocketAddr, ReturnFlags)>> {
+        self.socket
+            .recv_msg_managed_with_pool(&self.pool, len, control)
+            .await
+    }
+
+    /// Same as [`UdpSocket::recv_msg_multi`], using the bound [`BufferPool`].
+    pub fn recv_msg_multi(
+        &self,
+        control_len: usize,
+    ) -> impl Stream<Item = io::Result<RecvMsgMultiResult>> + use<> {
+        self.socket
+            .recv_msg_multi_with_pool(&self.pool, control_len)
     }
 }
 
