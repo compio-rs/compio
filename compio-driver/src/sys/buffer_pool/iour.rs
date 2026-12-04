@@ -6,7 +6,7 @@ use std::{
     sync::atomic::Ordering,
 };
 
-use io_uring::types::BufRingEntry;
+use io_uring::types::{BufRingEntry, IOU_PBUF_RING_INC};
 use rustix::mm::{MapFlags, ProtFlags, mmap_anonymous, munmap};
 use synchrony::unsync::atomic::AtomicU16;
 
@@ -46,6 +46,18 @@ impl BufControl {
     ) -> io::Result<Self> {
         debug_assert!(bufs.len().is_power_of_two());
 
+        // The pool hands out every completion from the start of its buffer and
+        // gives the buffer back to the ring once it is dropped, which is only
+        // sound when each completion uses the whole buffer. On a ring that
+        // consumes buffers incrementally, the kernel keeps a buffer reported
+        // with `IORING_CQE_F_BUF_MORE` and keeps writing into it.
+        if flags & IOU_PBUF_RING_INC as u16 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the buffer pool does not support IOU_PBUF_RING_INC",
+            ));
+        }
+
         let driver = driver.as_iour_mut().expect("Should be iour");
 
         let len = NonZeroU16::new(bufs.len() as u16).expect("Empty buffers");
@@ -57,16 +69,20 @@ impl BufControl {
             .expect("mmap failed")
             .cast::<BufRingEntry>();
 
-        let mut this = Self { ptr, len, size };
-
-        unsafe {
+        if let Err(e) = unsafe {
             driver.inner().submitter().register_buf_ring_with_flags(
                 ptr.addr().get() as u64,
                 len.get(),
                 Self::BUF_GROUP,
                 flags,
             )
-        }?;
+        } {
+            // SAFETY: The map was not registered.
+            unsafe { munmap(ptr.cast().as_ptr(), size) }?;
+            return Err(e);
+        }
+
+        let mut this = Self { ptr, len, size };
 
         for (id, buf) in bufs.iter().enumerate() {
             let ptr = buf.expect("Cannot initialize with null bufs");
