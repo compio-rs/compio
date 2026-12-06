@@ -12,13 +12,14 @@ use std::{
     future::Future,
     io,
     net::{IpAddr, SocketAddr},
+    num::NonZero,
     sync::atomic::Ordering,
 };
 
 use compio_buf::{BufResult, IntoInner, IoBuf, IoBufExt, IoBufMut, buf_try};
 use compio_io::ancillary::{AncillaryBuf, AncillaryIter, CodecError};
 use compio_net::{UdpSocket, gro_segment_size, push_gso_segment_size};
-use quinn_proto::{EcnCodepoint, Transmit};
+use noq_proto::{EcnCodepoint, Transmit};
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock;
 
@@ -99,8 +100,8 @@ macro_rules! set_socket_option {
 #[derive(Debug)]
 pub(crate) struct Socket {
     inner: UdpSocket,
-    max_gro_segments: usize,
-    max_gso_segments: usize,
+    max_gro_segments: NonZero<usize>,
+    max_gso_segments: NonZero<usize>,
     may_fragment: bool,
     has_gso_error: AtomicBool,
     #[cfg(freebsd)]
@@ -194,8 +195,8 @@ impl Socket {
 
         // GRO
         let max_gro_segments = match socket.set_gro(true) {
-            Ok(()) => 64,
-            Err(e) if error_is_unsupported(&e) => 1,
+            Ok(()) => NonZero::new(64).unwrap(),
+            Err(e) if error_is_unsupported(&e) => NonZero::new(1).unwrap(),
             Err(e) => {
                 compio_log::warn!("failed to enable GRO: {}", e);
                 return Err(e);
@@ -203,7 +204,7 @@ impl Socket {
         };
 
         // GSO
-        let max_gso_segments = socket.max_gso_segments();
+        let max_gso_segments = NonZero::new(socket.max_gso_segments()).unwrap();
 
         #[cfg(freebsd)]
         let encode_src_ip_v4 =
@@ -231,14 +232,14 @@ impl Socket {
     }
 
     #[inline]
-    pub fn max_gro_segments(&self) -> usize {
+    pub fn max_gro_segments(&self) -> NonZero<usize> {
         self.max_gro_segments
     }
 
     #[inline]
-    pub fn max_gso_segments(&self) -> usize {
+    pub fn max_gso_segments(&self) -> NonZero<usize> {
         if self.has_gso_error.load(Ordering::Relaxed) {
-            1
+            NonZero::new(1).unwrap()
         } else {
             self.max_gso_segments
         }
@@ -455,9 +456,7 @@ impl Socket {
                     Some(libc::EMSGSIZE) => {}
                     _ => {
                         #[cfg(linux_all)]
-                        if matches!(e.raw_os_error(), Some(libc::EIO) | Some(libc::EINVAL))
-                            && self.max_gso_segments() > 1
-                        {
+                        if matches!(e.raw_os_error(), Some(libc::EIO) | Some(libc::EINVAL)) {
                             self.has_gso_error.store(true, Ordering::Relaxed);
                         }
                         compio_log::info!("failed to send UDP datagram: {e:?}, {transmit:?}");
@@ -675,7 +674,7 @@ mod tests {
 
         let max_segments = active.max_gso_segments();
         const SEGMENT_SIZE: usize = 128;
-        let content = vec![0xAB; SEGMENT_SIZE * max_segments];
+        let content = vec![0xAB; SEGMENT_SIZE * max_segments.get()];
 
         let transmit = Transmit {
             destination: passive.local_addr().unwrap(),

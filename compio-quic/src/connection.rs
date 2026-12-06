@@ -2,6 +2,7 @@ use std::{
     collections::VecDeque,
     fmt::Debug,
     net::{IpAddr, SocketAddr},
+    num::{NonZero, NonZeroU32},
     pin::{Pin, pin},
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
@@ -17,10 +18,11 @@ use futures_util::{
     select, stream,
 };
 #[cfg(rustls)]
-use quinn_proto::crypto::rustls::HandshakeData;
-use quinn_proto::{
-    ConnectionHandle, ConnectionStats, Dir, EndpointEvent, Side, StreamEvent, StreamId, VarInt,
-    congestion::Controller,
+use noq_proto::crypto::rustls::HandshakeData;
+use noq_proto::{
+    ClosePathError, ClosedPath, ConnectionHandle, ConnectionStats, Dir, EndpointEvent, FourTuple,
+    MultipathNotNegotiated, NetworkChangeHint, PathError, PathId, PathStats, PathStatus,
+    SetPathStatusError, Side, StreamEvent, StreamId, VarInt, congestion::Controller,
 };
 use rustc_hash::FxHashMap as HashMap;
 use thiserror::Error;
@@ -36,12 +38,12 @@ use crate::{
 #[derive(Debug)]
 pub(crate) enum ConnectionEvent {
     Close(VarInt, Bytes),
-    Proto(quinn_proto::ConnectionEvent),
+    Proto(noq_proto::ConnectionEvent),
 }
 
 #[derive(Debug)]
 pub(crate) struct ConnectionState {
-    pub(crate) conn: quinn_proto::Connection,
+    pub(crate) conn: noq_proto::Connection,
     pub(crate) error: Option<ConnectionError>,
     connected: bool,
     worker: Option<JoinHandle<()>>,
@@ -134,7 +136,7 @@ fn implicit_close(this: &Shared<ConnectionInner>) {
 impl ConnectionInner {
     fn new(
         handle: ConnectionHandle,
-        conn: quinn_proto::Connection,
+        conn: noq_proto::Connection,
         socket: Socket,
         events_tx: Sender<(ConnectionHandle, EndpointEvent)>,
         events_rx: Receiver<ConnectionEvent>,
@@ -228,14 +230,26 @@ impl ConnectionInner {
             };
 
             if let Some(mut buf) = send_buf.take() {
-                let mtu = state.conn.current_mtu() as usize;
-                if let Some(transmit) = state.conn.poll_transmit(
-                    Instant::now(),
-                    // larger GSO batches than the max UDP payload over IPv4
-                    // fail with `EMSGSIZE`
-                    self.socket.max_gso_segments().min(65507 / mtu).max(1),
-                    &mut buf,
-                ) {
+                let mut mtu = state.conn.current_mtu();
+                if state.conn.is_multipath_negotiated() {
+                    // poll_transmit can select any path. current_mtu reports
+                    // the smallest.
+                    for path in state.conn.paths() {
+                        if let Some(stats) = state.conn.path_stats(path) {
+                            mtu = mtu.max(stats.current_mtu);
+                        }
+                    }
+                }
+                // Larger GSO batches than the max IPv4 UDP payload fail with
+                // EMSGSIZE.
+                let max_batch =
+                    NonZero::new(65_507 / usize::from(mtu)).unwrap_or(NonZero::<usize>::MIN);
+                let max_segments = self.socket.max_gso_segments().min(max_batch);
+                if let Some(transmit) =
+                    state
+                        .conn
+                        .poll_transmit(Instant::now(), max_segments, &mut buf)
+                {
                     transmit_fut.set(async move { self.socket.send(buf, &transmit).await }.fuse())
                 } else {
                     send_buf = Some(buf);
@@ -249,7 +263,7 @@ impl ConnectionInner {
             }
 
             while let Some(event) = state.conn.poll() {
-                use quinn_proto::Event::*;
+                use noq_proto::Event::*;
                 match event {
                     HandshakeDataReady => {
                         if let Some(waker) = state.on_handshake_data.take() {
@@ -286,6 +300,7 @@ impl ConnectionInner {
                         .for_each(Waker::wake),
                     DatagramReceived => state.datagram_received.drain(..).for_each(Waker::wake),
                     DatagramsUnblocked => state.datagrams_unblocked.drain(..).for_each(Waker::wake),
+                    HandshakeConfirmed | Path(_) | NatTraversal(_) => {}
                 }
             }
 
@@ -308,44 +323,9 @@ macro_rules! conn_fn {
             self.0.state().conn.side()
         }
 
-        /// The local IP address which was used when the peer established
-        /// the connection.
-        ///
-        /// This can be different from the address the endpoint is bound to, in case
-        /// the endpoint is bound to a wildcard address like `0.0.0.0` or `::`.
-        ///
-        /// This will return `None` for clients, or when the platform does not
-        /// expose this information.
-        pub fn local_ip(&self) -> Option<IpAddr> {
-            self.0.state().conn.local_ip()
-        }
-
-        /// The peer's UDP address.
-        ///
-        /// Will panic if called after `poll` has returned `Ready`.
-        pub fn remote_address(&self) -> SocketAddr {
-            self.0.state().conn.remote_address()
-        }
-
-        /// Current best estimate of this connection's latency (round-trip-time).
-        pub fn rtt(&self) -> Duration {
-            self.0.state().conn.rtt()
-        }
-
-        /// Minimum RTT seen on this path, ignoring ack delay.
-        pub fn min_rtt(&self) -> Duration {
-            self.0.state().conn.min_rtt()
-        }
-
         /// Connection statistics.
         pub fn stats(&self) -> ConnectionStats {
             self.0.state().conn.stats()
-        }
-
-        /// Current state of the congestion control algorithm. (For debugging
-        /// purposes)
-        pub fn congestion_state(&self) -> Box<dyn Controller> {
-            self.0.state().conn.congestion_state().clone_box()
         }
 
         /// Cryptographic identity of the peer.
@@ -384,7 +364,7 @@ macro_rules! conn_fn {
             output: &mut [u8],
             label: &[u8],
             context: &[u8],
-        ) -> Result<(), quinn_proto::crypto::ExportKeyingMaterialError> {
+        ) -> Result<(), noq_proto::crypto::ExportKeyingMaterialError> {
             self.0
                 .state()
                 .conn
@@ -402,10 +382,34 @@ pub struct Connecting(Shared<ConnectionInner>);
 impl Connecting {
     conn_fn!();
 
+    /// The local IP address used for the handshake, if known.
+    ///
+    /// Panics if the initial path has been discarded.
+    pub fn local_ip(&self) -> Option<IpAddr> {
+        self.0
+            .state()
+            .conn
+            .network_path(PathId::ZERO)
+            .expect("initial path exists during the handshake")
+            .local_ip()
+    }
+
+    /// The peer's UDP address during the handshake.
+    ///
+    /// Panics if the initial path has been discarded.
+    pub fn remote_address(&self) -> SocketAddr {
+        self.0
+            .state()
+            .conn
+            .network_path(PathId::ZERO)
+            .expect("initial path exists during the handshake")
+            .remote()
+    }
+
     #[track_caller]
     pub(crate) fn new(
         handle: ConnectionHandle,
-        conn: quinn_proto::Connection,
+        conn: noq_proto::Connection,
         socket: Socket,
         events_tx: Sender<(ConnectionHandle, EndpointEvent)>,
         events_rx: Receiver<ConnectionEvent>,
@@ -541,6 +545,195 @@ pub struct Connection(Shared<ConnectionInner>);
 impl Connection {
     conn_fn!();
 
+    /// Returns all known path IDs, including paths whose state is retained
+    /// while they are being closed.
+    ///
+    /// See [`noq_proto::Connection::paths`].
+    pub fn paths(&self) -> Vec<PathId> {
+        self.0.state().conn.paths()
+    }
+
+    /// Returns the local and remote addresses of a path.
+    ///
+    /// See [`noq_proto::Connection::network_path`].
+    pub fn network_path(&self, path_id: PathId) -> Result<FourTuple, ClosedPath> {
+        self.0.state().conn.network_path(path_id)
+    }
+
+    /// Returns the local scheduling status of a path.
+    ///
+    /// See [`noq_proto::Connection::path_status`].
+    pub fn path_status(&self, path_id: PathId) -> Result<PathStatus, ClosedPath> {
+        self.0.state().conn.path_status(path_id)
+    }
+
+    /// Returns the peer's scheduling status for a path.
+    ///
+    /// See [`noq_proto::Connection::remote_path_status`].
+    pub fn remote_path_status(&self, path_id: PathId) -> Option<PathStatus> {
+        self.0.state().conn.remote_path_status(path_id)
+    }
+
+    /// Returns statistics for a path.
+    ///
+    /// See [`noq_proto::Connection::path_stats`].
+    pub fn path_stats(&self, path_id: PathId) -> Option<PathStats> {
+        self.0.state().conn.path_stats(path_id)
+    }
+
+    /// Returns the address observed by the peer over a path, if reported.
+    ///
+    /// See [`noq_proto::Connection::path_observed_address`].
+    pub fn path_observed_address(&self, path_id: PathId) -> Result<Option<SocketAddr>, ClosedPath> {
+        self.0.state().conn.path_observed_address(path_id)
+    }
+
+    /// Returns the current RTT estimate for a path.
+    ///
+    /// See [`noq_proto::Connection::rtt`].
+    pub fn rtt(&self, path_id: PathId) -> Option<Duration> {
+        self.0.state().conn.rtt(path_id)
+    }
+
+    /// Returns a snapshot of a path's congestion controller.
+    ///
+    /// See [`noq_proto::Connection::congestion_state`].
+    pub fn congestion_state(&self, path_id: PathId) -> Option<Box<dyn Controller>> {
+        self.0
+            .state()
+            .conn
+            .congestion_state(path_id)
+            .map(Controller::clone_box)
+    }
+
+    /// Whether the multipath extension was negotiated.
+    ///
+    /// See [`noq_proto::Connection::is_multipath_negotiated`].
+    pub fn is_multipath_negotiated(&self) -> bool {
+        self.0.state().conn.is_multipath_negotiated()
+    }
+
+    /// Opens an additional path and returns its ID.
+    ///
+    /// Validation proceeds asynchronously after this method returns.
+    /// See [`noq_proto::Connection::open_path`].
+    pub fn open_path(
+        &self,
+        network_path: FourTuple,
+        initial_status: PathStatus,
+    ) -> Result<PathId, PathError> {
+        let mut state = self.0.state();
+        let result = state
+            .conn
+            .open_path(network_path, initial_status, Instant::now());
+        state.wake();
+        result
+    }
+
+    /// Opens a path if a matching network path is absent.
+    ///
+    /// Returns the path ID and whether it already existed.
+    /// See [`noq_proto::Connection::open_path_ensure`].
+    pub fn open_path_ensure(
+        &self,
+        network_path: FourTuple,
+        initial_status: PathStatus,
+    ) -> Result<(PathId, bool), PathError> {
+        let mut state = self.0.state();
+        let result = state
+            .conn
+            .open_path_ensure(network_path, initial_status, Instant::now());
+        state.wake();
+        result
+    }
+
+    /// Closes a path with the given application error code.
+    ///
+    /// See [`noq_proto::Connection::close_path`].
+    pub fn close_path(&self, path_id: PathId, error_code: VarInt) -> Result<(), ClosePathError> {
+        let mut state = self.0.state();
+        let result = state.conn.close_path(Instant::now(), path_id, error_code);
+        state.wake();
+        result
+    }
+
+    /// Sets the local scheduling status of a path, returning its previous
+    /// status.
+    ///
+    /// See [`noq_proto::Connection::set_path_status`].
+    pub fn set_path_status(
+        &self,
+        path_id: PathId,
+        status: PathStatus,
+    ) -> Result<PathStatus, SetPathStatusError> {
+        let mut state = self.0.state();
+        let result = state.conn.set_path_status(path_id, status);
+        state.wake();
+        result
+    }
+
+    /// Sets a path's idle timeout, returning the previous setting.
+    ///
+    /// See [`noq_proto::Connection::set_path_max_idle_timeout`].
+    pub fn set_path_max_idle_timeout(
+        &self,
+        path_id: PathId,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Duration>, ClosedPath> {
+        let mut state = self.0.state();
+        let result = state
+            .conn
+            .set_path_max_idle_timeout(Instant::now(), path_id, timeout);
+        state.wake();
+        result
+    }
+
+    /// Sets a path's keep-alive interval, returning the previous setting.
+    ///
+    /// See [`noq_proto::Connection::set_path_keep_alive_interval`].
+    pub fn set_path_keep_alive_interval(
+        &self,
+        path_id: PathId,
+        interval: Option<Duration>,
+    ) -> Result<Option<Duration>, ClosedPath> {
+        let mut state = self.0.state();
+        let result = state.conn.set_path_keep_alive_interval(path_id, interval);
+        state.wake();
+        result
+    }
+
+    /// Sets the maximum number of concurrent paths.
+    ///
+    /// See [`noq_proto::Connection::set_max_concurrent_paths`].
+    pub fn set_max_concurrent_paths(
+        &self,
+        count: NonZeroU32,
+    ) -> Result<(), MultipathNotNegotiated> {
+        let mut state = self.0.state();
+        let result = state.conn.set_max_concurrent_paths(Instant::now(), count);
+        state.wake();
+        result
+    }
+
+    /// Sends an ACK-eliciting ping on a path.
+    ///
+    /// See [`noq_proto::Connection::ping_path`].
+    pub fn ping_path(&self, path_id: PathId) -> Result<(), ClosedPath> {
+        let mut state = self.0.state();
+        let result = state.conn.ping_path(path_id);
+        state.wake();
+        result
+    }
+
+    /// Notifies the protocol of a local network change.
+    ///
+    /// See [`noq_proto::Connection::handle_network_change`].
+    pub fn handle_network_change(&self, hint: Option<&dyn NetworkChangeHint>) {
+        let mut state = self.0.state();
+        state.conn.handle_network_change(hint, Instant::now());
+        state.wake();
+    }
+
     /// Update traffic keys spontaneously
     ///
     /// This primarily exists for testing purposes.
@@ -592,14 +785,14 @@ impl Connection {
         state.wake();
     }
 
-    /// See [`quinn_proto::TransportConfig::send_window()`]
+    /// See [`noq_proto::TransportConfig::send_window()`]
     pub fn set_send_window(&self, send_window: u64) {
         let mut state = self.0.state();
         state.conn.set_send_window(send_window);
         state.wake();
     }
 
-    /// See [`quinn_proto::TransportConfig::receive_window()`]
+    /// See [`noq_proto::TransportConfig::receive_window()`]
     pub fn set_receive_window(&self, receive_window: VarInt) {
         let mut state = self.0.state();
         state.conn.set_receive_window(receive_window);
@@ -704,7 +897,7 @@ impl Connection {
         cx: Option<&mut Context>,
         data: Bytes,
     ) -> Result<(), Result<SendDatagramError, Bytes>> {
-        use quinn_proto::SendDatagramError::*;
+        use noq_proto::SendDatagramError::*;
         let mut state = self.0.try_state().map_err(|e| Ok(e.into()))?;
         state
             .conn
@@ -964,13 +1157,13 @@ pub enum ConnectionError {
     /// The peer violated the QUIC specification as understood by this
     /// implementation
     #[error(transparent)]
-    TransportError(#[from] quinn_proto::TransportError),
+    TransportError(#[from] noq_proto::TransportError),
     /// The peer's QUIC stack aborted the connection automatically
     #[error("aborted by peer: {0}")]
-    ConnectionClosed(quinn_proto::ConnectionClose),
+    ConnectionClosed(noq_proto::ConnectionClose),
     /// The peer closed the connection
     #[error("closed by peer: {0}")]
-    ApplicationClosed(quinn_proto::ApplicationClose),
+    ApplicationClosed(noq_proto::ApplicationClose),
     /// The peer is unable to continue processing this connection, usually due
     /// to having restarted
     #[error("reset by peer")]
@@ -980,8 +1173,8 @@ pub enum ConnectionError {
     ///
     /// If neither side is sending keep-alives, a connection will time out after
     /// a long enough idle period even if the peer is still reachable. See
-    /// also [`TransportConfig::max_idle_timeout()`](quinn_proto::TransportConfig::max_idle_timeout())
-    /// and [`TransportConfig::keep_alive_interval()`](quinn_proto::TransportConfig::keep_alive_interval()).
+    /// also [`TransportConfig::max_idle_timeout()`](noq_proto::TransportConfig::max_idle_timeout())
+    /// and [`TransportConfig::keep_alive_interval()`](noq_proto::TransportConfig::keep_alive_interval()).
     #[error("timed out")]
     TimedOut,
     /// The local application closed the connection
@@ -995,9 +1188,9 @@ pub enum ConnectionError {
     CidsExhausted,
 }
 
-impl From<quinn_proto::ConnectionError> for ConnectionError {
-    fn from(value: quinn_proto::ConnectionError) -> Self {
-        use quinn_proto::ConnectionError::*;
+impl From<noq_proto::ConnectionError> for ConnectionError {
+    fn from(value: noq_proto::ConnectionError) -> Self {
+        use noq_proto::ConnectionError::*;
 
         match value {
             VersionMismatch => ConnectionError::VersionMismatch,

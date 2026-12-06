@@ -34,7 +34,7 @@ macro_rules! echo_server_impl {
                         // once
                         let mut bufs: [Bytes; 32] = std::array::from_fn(|_| Bytes::new());
 
-                        if let Ok(Some(n)) = recv.read_chunks(&mut bufs).await {
+                        if let Ok(Some(n)) = recv.read_many_chunks(&mut bufs).await {
                             if send.write_all_chunks(&mut bufs[..n]).await.is_err() {
                                 break;
                             }
@@ -75,7 +75,7 @@ fn start_compio_quic_server(
     rx.recv().unwrap()
 }
 
-fn start_quinn_server(
+fn start_noq_server(
     cert: rustls::pki_types::CertificateDer<'static>,
     key_der: rustls::pki_types::PrivateKeyDer<'static>,
 ) -> SocketAddr {
@@ -88,10 +88,9 @@ fn start_quinn_server(
             .unwrap()
             .block_on(async {
                 let server_config =
-                    quinn::ServerConfig::with_single_cert(vec![cert], key_der).unwrap();
+                    noq::ServerConfig::with_single_cert(vec![cert], key_der).unwrap();
                 let server =
-                    quinn::Endpoint::server(server_config, (Ipv4Addr::LOCALHOST, 0).into())
-                        .unwrap();
+                    noq::Endpoint::server(server_config, (Ipv4Addr::LOCALHOST, 0).into()).unwrap();
 
                 tx.send(server.local_addr().unwrap()).unwrap();
 
@@ -142,8 +141,8 @@ async fn compio_quic_echo_client(
     elapsed
 }
 
-async fn quinn_echo_client(
-    client: &quinn::Endpoint,
+async fn noq_echo_client(
+    client: &noq::Endpoint,
     remote: SocketAddr,
     data: &[u8],
     iters: u64,
@@ -184,7 +183,7 @@ fn main() {
     let key_der: rustls::pki_types::PrivateKeyDer = signing_key.serialize_der().try_into().unwrap();
 
     let compio_quic_server = start_compio_quic_server(cert.clone(), key_der.clone_key());
-    let quinn_server = start_quinn_server(cert.clone(), key_der);
+    let noq_server = start_noq_server(cert.clone(), key_der);
 
     let compio_rt = compio_runtime::Runtime::new().unwrap();
     let compio_quic_client = compio_rt.block_on(async {
@@ -201,11 +200,11 @@ fn main() {
         .enable_all()
         .build()
         .unwrap();
-    let quinn_client = tokio_rt.block_on(async {
+    let noq_client = tokio_rt.block_on(async {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert).unwrap();
-        let client_config = quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
-        let mut client = quinn::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let client_config = noq::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+        let client = noq::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
         client.set_default_client_config(client_config);
         client
     });
@@ -221,7 +220,7 @@ fn main() {
 
     for (server_name, remote) in [
         ("compio-quic-server", compio_quic_server),
-        ("quinn-server", quinn_server),
+        ("noq-server", noq_server),
     ] {
         g.bench_function(BenchmarkId::new("compio-quic", server_name), |b| {
             b.to_async(&compio_rt).iter_custom(|iters| {
@@ -229,9 +228,9 @@ fn main() {
             });
         });
 
-        g.bench_function(BenchmarkId::new("quinn", server_name), |b| {
+        g.bench_function(BenchmarkId::new("noq", server_name), |b| {
             b.to_async(&tokio_rt)
-                .iter_custom(|iters| quinn_echo_client(&quinn_client, remote, &data, iters));
+                .iter_custom(|iters| noq_echo_client(&noq_client, remote, &data, iters));
         });
     }
     g.finish();
