@@ -47,10 +47,13 @@ mod cancel;
 pub use cancel::*;
 
 mod buffer_pool;
-pub use buffer_pool::{BoxAllocator, BufferAllocator, BufferPool, BufferRef};
+pub use buffer_pool::{
+    BoxAllocator, BufferAllocator, BufferGroup, BufferPool, BufferPoolConfig, BufferPoolHandle,
+    BufferRef,
+};
 
 use crate::{
-    buffer_pool::{BufferAlloc, BufferPoolRoot},
+    buffer_pool::{BufferAlloc, BufferGroupState},
     key::ErasedKey,
     panic::resume_unwind_io,
     sys::op::OpCodeFlag,
@@ -100,50 +103,13 @@ impl<K, R> PushEntry<K, R> {
 /// It owns the operations to keep the driver safe.
 pub struct Proactor {
     driver: Driver,
-    buffer_pool: BufferPoolState,
-}
-
-enum BufferPoolState {
-    Uninit {
-        allocator: BufferAlloc,
-        num_of_bufs: u16,
-        buffer_len: usize,
-        flags: u16,
-    },
-    Init(BufferPoolRoot),
-}
-
-impl BufferPoolState {
-    fn get(&mut self, driver: &mut Driver) -> io::Result<BufferPool> {
-        loop {
-            match self {
-                BufferPoolState::Uninit {
-                    allocator,
-                    num_of_bufs,
-                    buffer_len,
-                    flags,
-                } => {
-                    *self = BufferPoolState::Init(BufferPoolRoot::new(
-                        driver,
-                        *allocator,
-                        *num_of_bufs,
-                        *buffer_len,
-                        *flags,
-                    )?);
-                }
-                BufferPoolState::Init(root) => return Ok(root.get_pool()),
-            }
-        }
-    }
+    buffer_group: BufferGroupState,
 }
 
 impl Drop for Proactor {
     fn drop(&mut self) {
-        let BufferPoolState::Init(buffer_pool) = &mut self.buffer_pool else {
-            return;
-        };
-        debug_assert!(buffer_pool.is_unique()); // Just in case. Shouldn't happen
-        _ = unsafe { buffer_pool.release(&mut self.driver) };
+        self.driver.shutdown();
+        self.buffer_group.release_all(&mut self.driver);
     }
 }
 
@@ -164,12 +130,7 @@ impl Proactor {
     fn with_builder(builder: &ProactorBuilder) -> io::Result<Self> {
         Ok(Self {
             driver: Driver::new(builder)?,
-            buffer_pool: BufferPoolState::Uninit {
-                allocator: builder.buffer_pool_allocator,
-                num_of_bufs: builder.buffer_pool_size,
-                buffer_len: builder.buffer_pool_buffer_len,
-                flags: builder.buffer_pool_flag,
-            },
+            buffer_group: BufferGroupState::new(builder.buffer_pool.clone()),
         })
     }
 
@@ -262,6 +223,22 @@ impl Proactor {
         op: T,
         extra: Extra,
     ) -> PushEntry<Key<T>, BufResult<usize, T>> {
+        if let Err(err) = self.buffer_group.reap(&mut self.driver) {
+            return PushEntry::Ready(BufResult(Err(err), op));
+        }
+        #[cfg(fusion)]
+        let pool = match self.driver_type() {
+            DriverType::IoUring => IourOpCode::buffer_pool(&op),
+            DriverType::Poll => PollOpCode::buffer_pool(&op),
+            _ => unreachable!("fusion only supports Unix drivers"),
+        };
+        #[cfg(not(fusion))]
+        let pool = OpCode::buffer_pool(&op);
+        if let Some(pool) = pool
+            && let Err(err) = self.validate_buffer_pool(pool)
+        {
+            return PushEntry::Ready(BufResult(Err(err), op));
+        }
         let key = Key::new(op, extra, self.driver_type());
         match self.driver.push(key.clone().erase()) {
             Poll::Pending => PushEntry::Pending(key),
@@ -292,7 +269,10 @@ impl Proactor {
     /// You need to call [`Proactor::pop`] to get the pushed
     /// operations.
     pub fn poll(&mut self, timeout: Option<Duration>) -> io::Result<()> {
-        self.driver.poll(timeout)
+        self.buffer_group.reap(&mut self.driver)?;
+        let result = self.driver.poll(timeout);
+        self.buffer_group.reap(&mut self.driver)?;
+        result
     }
 
     /// Get the pushed operations from the completion entries.
@@ -453,12 +433,25 @@ impl Proactor {
         Err(unsupported(personality))
     }
 
-    /// Get the buffer pool of the driver.
+    /// Get the default buffer pool of the driver.
     ///
     /// This will lazily initialize the pool at the first time it's accessed,
     /// and future access to the pool will be cheap and infallible.
     pub fn buffer_pool(&mut self) -> io::Result<BufferPool> {
-        self.buffer_pool.get(&mut self.driver)
+        self.buffer_group.default_pool(&mut self.driver)
+    }
+
+    /// Access the buffer pools owned by this proactor.
+    pub fn buffer_group(&mut self) -> BufferGroup<'_> {
+        BufferGroup {
+            driver: &mut self.driver,
+            state: &mut self.buffer_group,
+        }
+    }
+
+    /// Check that a pool belongs to this proactor and accepts new operations.
+    pub fn validate_buffer_pool(&self, pool: &BufferPool) -> io::Result<()> {
+        self.buffer_group.validate(pool)
     }
 }
 
@@ -586,10 +579,7 @@ pub struct ProactorBuilder {
     driver_type: Option<DriverType>,
     drop_timeout: Duration,
     op_flags: OpCodeFlag,
-    buffer_pool_size: u16,
-    buffer_pool_flag: u16,
-    buffer_pool_buffer_len: usize,
-    buffer_pool_allocator: BufferAlloc,
+    buffer_pool: BufferPoolConfig,
 }
 
 // SAFETY: `RawFd` is thread safe.
@@ -619,10 +609,7 @@ impl ProactorBuilder {
             driver_type: None,
             drop_timeout: Duration::from_secs(5),
             op_flags: OpCodeFlag::empty(),
-            buffer_pool_size: 8,
-            buffer_pool_flag: 0,
-            buffer_pool_buffer_len: 8192,
-            buffer_pool_allocator: BufferAlloc::new::<BoxAllocator>(),
+            buffer_pool: BufferPoolConfig::new(),
         }
     }
 
@@ -827,7 +814,7 @@ impl ProactorBuilder {
     ///
     /// Default to be `8`.
     pub fn buffer_pool_size(&mut self, size: NonZero<u16>) -> &mut Self {
-        self.buffer_pool_size = size.get();
+        self.buffer_pool.size = size.get();
         self
     }
 
@@ -837,7 +824,7 @@ impl ProactorBuilder {
     ///
     /// Default to be `0`.
     pub fn buffer_pool_flag(&mut self, flag: u16) -> &mut Self {
-        self.buffer_pool_flag = flag;
+        self.buffer_pool.flags = flag;
         self
     }
 
@@ -845,7 +832,7 @@ impl ProactorBuilder {
     ///
     /// Default to be `8192`.
     pub fn buffer_pool_buffer_len(&mut self, size: usize) -> &mut Self {
-        self.buffer_pool_buffer_len = size;
+        self.buffer_pool.buffer_len = size;
         self
     }
 
@@ -866,7 +853,13 @@ impl ProactorBuilder {
     /// [very poor]: https://github.com/compio-rs/compio/issues/472
     /// [a bug related to FSRM]: https://bugs.launchpad.net/ubuntu/+source/glibc/+bug/2030515
     pub fn buffer_pool_allocator<A: BufferAllocator>(&mut self) -> &mut Self {
-        self.buffer_pool_allocator = BufferAlloc::new::<A>();
+        self.buffer_pool.allocator = BufferAlloc::new::<A>();
+        self
+    }
+
+    /// Configure the default buffer pool with a [`BufferPoolConfig`].
+    pub fn buffer_pool_config(&mut self, config: BufferPoolConfig) -> &mut Self {
+        self.buffer_pool = config;
         self
     }
 

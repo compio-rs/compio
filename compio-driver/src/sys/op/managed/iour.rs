@@ -13,6 +13,7 @@ use socket2::{SockAddr, SockAddrStorage, socklen_t};
 
 use crate::{
     AsSocketState, BufferPool, BufferRef, Extra, IourOpCode as OpCode, OpEntry,
+    buffer_pool::BufferPoolLease,
     op::TakeBuffer,
     sys::pal::{is_kernel_at_least, set_poll_first},
 };
@@ -23,7 +24,7 @@ pub struct ReadManagedAt<S> {
     pub(crate) offset: u64,
     buffer_group: u16,
     len: u32,
-    buffer_pool: BufferPool,
+    buffer_pool: BufferPoolLease,
     buffer: Option<BufferRef>,
 }
 
@@ -37,7 +38,7 @@ impl<S> ReadManagedAt<S> {
             len: len.try_into().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "required length too long")
             })?,
-            buffer_pool: buffer_pool.clone(),
+            buffer_pool: buffer_pool.lease()?,
             buffer: None,
         })
     }
@@ -45,6 +46,10 @@ impl<S> ReadManagedAt<S> {
 
 unsafe impl<S: AsFd> OpCode for ReadManagedAt<S> {
     type Control = ();
+
+    fn buffer_pool(&self) -> Option<&BufferPool> {
+        Some(&self.buffer_pool)
+    }
 
     fn create_entry(&mut self, _: &mut Self::Control) -> OpEntry {
         let fd = Fd(self.fd.as_fd().as_raw_fd());
@@ -83,7 +88,7 @@ pub struct ReadManaged<S> {
     fd: S,
     len: u32,
     buffer_group: u16,
-    buffer_pool: BufferPool,
+    buffer_pool: BufferPoolLease,
     buffer: Option<BufferRef>,
 }
 
@@ -96,7 +101,7 @@ impl<S> ReadManaged<S> {
             len: len.try_into().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "required length too long")
             })?,
-            buffer_pool: pool.clone(),
+            buffer_pool: pool.lease()?,
             buffer: None,
         })
     }
@@ -104,6 +109,10 @@ impl<S> ReadManaged<S> {
 
 unsafe impl<S: AsFd> OpCode for ReadManaged<S> {
     type Control = ();
+
+    fn buffer_pool(&self) -> Option<&BufferPool> {
+        Some(&self.buffer_pool)
+    }
 
     fn create_entry(&mut self, _: &mut Self::Control) -> OpEntry {
         let fd = self.fd.as_fd().as_raw_fd();
@@ -142,7 +151,7 @@ pub struct RecvManaged<S> {
     len: u32,
     flags: RecvFlags,
     buffer_group: u16,
-    buffer_pool: BufferPool,
+    buffer_pool: BufferPoolLease,
     buffer: Option<BufferRef>,
 }
 
@@ -156,7 +165,7 @@ impl<S> RecvManaged<S> {
                 io::Error::new(io::ErrorKind::InvalidInput, "required length too long")
             })?,
             flags,
-            buffer_pool: buffer_pool.clone(),
+            buffer_pool: buffer_pool.lease()?,
             buffer: None,
         })
     }
@@ -164,6 +173,10 @@ impl<S> RecvManaged<S> {
 
 unsafe impl<S: AsSocketState> OpCode for RecvManaged<S> {
     type Control = ();
+
+    fn buffer_pool(&self) -> Option<&BufferPool> {
+        Some(&self.buffer_pool)
+    }
 
     fn create_entry(&mut self, _: &mut Self::Control) -> OpEntry {
         let fd = self.fd.as_fd().as_raw_fd();
@@ -205,7 +218,7 @@ pub struct RecvFromManaged<S> {
     name_len: socklen_t,
     buffer_len: usize,
     buffer_group: u16,
-    buffer_pool: BufferPool,
+    buffer_pool: BufferPoolLease,
     buffer: Option<BufferRef>,
 }
 
@@ -236,7 +249,7 @@ impl<S> RecvFromManaged<S> {
             name_len: 0,
             buffer_len: len,
             addr,
-            buffer_pool: buffer_pool.clone(),
+            buffer_pool: buffer_pool.lease()?,
             buffer: None,
         })
     }
@@ -254,6 +267,10 @@ impl<S> TakeBuffer for RecvFromManaged<S> {
 
 unsafe impl<S: AsSocketState> OpCode for RecvFromManaged<S> {
     type Control = RecvFromManagedControl;
+
+    fn buffer_pool(&self) -> Option<&BufferPool> {
+        Some(&self.buffer_pool)
+    }
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
         ctrl.iovec.iov_len = self.buffer_len;
@@ -320,6 +337,10 @@ impl<C: IoBufMut, S: AsFd> RecvMsgManaged<C, S> {
 
 unsafe impl<C: IoBufMut, S: AsSocketState> OpCode for RecvMsgManaged<C, S> {
     type Control = RecvFromManagedControl;
+
+    fn buffer_pool(&self) -> Option<&BufferPool> {
+        self.op.buffer_pool()
+    }
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
         unsafe { self.op.init(ctrl) };
@@ -425,6 +446,10 @@ impl<S> ReadMultiAt<S> {
 unsafe impl<S: AsFd> OpCode for ReadMultiAt<S> {
     type Control = ();
 
+    fn buffer_pool(&self) -> Option<&BufferPool> {
+        self.inner.buffer_pool()
+    }
+
     fn create_entry(&mut self, _: &mut Self::Control) -> OpEntry {
         let fd = self.inner.fd.as_fd().as_raw_fd();
         opcode::ReadMulti::new(Fd(fd), self.inner.len, self.inner.buffer_group)
@@ -493,6 +518,10 @@ impl<S> ReadMulti<S> {
 unsafe impl<S: AsFd> OpCode for ReadMulti<S> {
     type Control = ();
 
+    fn buffer_pool(&self) -> Option<&BufferPool> {
+        self.inner.buffer_pool()
+    }
+
     fn create_entry(&mut self, _: &mut Self::Control) -> OpEntry {
         let fd = self.inner.fd.as_fd().as_raw_fd();
         opcode::ReadMulti::new(Fd(fd), self.inner.len, self.inner.buffer_group)
@@ -560,6 +589,10 @@ impl<S> RecvMulti<S> {
 
 unsafe impl<S: AsSocketState> OpCode for RecvMulti<S> {
     type Control = ();
+
+    fn buffer_pool(&self) -> Option<&BufferPool> {
+        self.inner.buffer_pool()
+    }
 
     fn create_entry(&mut self, control: &mut Self::Control) -> OpEntry {
         if is_kernel_at_least((6, 0)) {
@@ -705,7 +738,7 @@ struct RecvMsgMultiImpl<S: AsFd> {
     flags: RecvFlags,
     control_len: usize,
     buffer_group: u16,
-    buffer_pool: BufferPool,
+    buffer_pool: BufferPoolLease,
     buffer: Option<BufferRef>,
     multishots: VecDeque<MultishotResult>,
     len: usize,
@@ -723,7 +756,7 @@ impl<S: AsFd> RecvMsgMultiImpl<S> {
             buffer_group: buffer_pool.buffer_group()?,
             flags,
             control_len,
-            buffer_pool: buffer_pool.clone(),
+            buffer_pool: buffer_pool.lease()?,
             buffer: None,
             multishots: VecDeque::new(),
             len: 0,
@@ -743,6 +776,10 @@ impl<S: AsFd> TakeBuffer for RecvMsgMultiImpl<S> {
 
 unsafe impl<S: AsFd> OpCode for RecvMsgMultiImpl<S> {
     type Control = RecvFromManagedControl;
+
+    fn buffer_pool(&self) -> Option<&BufferPool> {
+        Some(&self.buffer_pool)
+    }
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
         ctrl.msg.msg_namelen = NLEN as _;
@@ -865,6 +902,10 @@ impl<S: AsFd> TakeBuffer for RecvMsgMultiFallback<S> {
 
 unsafe impl<S: AsSocketState> OpCode for RecvMsgMultiFallback<S> {
     type Control = RecvFromManagedControl;
+
+    fn buffer_pool(&self) -> Option<&BufferPool> {
+        self.op.buffer_pool()
+    }
 
     unsafe fn init(&mut self, control: &mut Self::Control) {
         unsafe { self.op.init(control) }
@@ -1025,6 +1066,10 @@ impl<S: AsFd> TakeBuffer for RecvMsgMulti<S> {
 unsafe impl<S: AsSocketState> OpCode for RecvMsgMulti<S> {
     type Control = RecvFromManagedControl;
 
+    fn buffer_pool(&self) -> Option<&BufferPool> {
+        match &self.inner { RecvMsgMultiInner::Impl(op) => op.buffer_pool(), RecvMsgMultiInner::Fallback(op) => op.buffer_pool(), }
+    }
+
     unsafe fn init(&mut self, control: &mut Self::Control) {
         match &mut self.inner {
             RecvMsgMultiInner::Impl(inner) => unsafe { inner.init(control) },
@@ -1132,6 +1177,10 @@ impl<S: AsFd> RecvFromMulti<S> {
 
 unsafe impl<S: AsSocketState> OpCode for RecvFromMulti<S> {
     type Control = RecvFromManagedControl;
+
+    fn buffer_pool(&self) -> Option<&BufferPool> {
+        self.op.buffer_pool()
+    }
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
         unsafe { self.op.init(ctrl) }

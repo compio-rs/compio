@@ -168,3 +168,81 @@ fn buffer_pool_recycle() {
     drop(pool);
     drop(buf);
 }
+
+#[test]
+fn buffer_group_claim_use_and_evict() {
+    use compio_driver::BufferPoolConfig;
+
+    let mut driver = Proactor::new().unwrap();
+    let mut other_driver = Proactor::new().unwrap();
+
+    let default_pool = driver.buffer_pool().unwrap();
+    let owner1 = driver
+        .buffer_group()
+        .claim(BufferPoolConfig::new().size(4).buffer_len(4096))
+        .unwrap();
+    let owner2 = driver
+        .buffer_group()
+        .claim(BufferPoolConfig::new().size(8).buffer_len(16384))
+        .unwrap();
+
+    let pool1 = owner1.as_pool();
+    let pool2 = owner2.as_pool();
+    assert_ne!(&default_pool, pool1);
+    assert_ne!(pool1, pool2);
+    assert!(pool1.is_alive());
+    assert_eq!(pool1.capacity().unwrap(), 4);
+    assert_eq!(pool1.buffer_len().unwrap(), 4096);
+    assert_eq!(pool2.capacity().unwrap(), 8);
+    assert_eq!(pool2.buffer_len().unwrap(), 16384);
+
+    // Real managed read using the custom pool.
+    #[cfg(not(windows))]
+    let file = std::fs::File::open("Cargo.toml").unwrap();
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED)
+            .open("Cargo.toml")
+            .unwrap()
+    };
+    let fd = SharedFd::new(file);
+    driver.attach(fd.as_raw_fd()).unwrap();
+
+    let op = ReadManagedAt::new(fd, 0, pool2, 1024).unwrap();
+    let res = push_and_wait(&mut driver, op);
+    let buffer = unsafe { res.take_buffer() }.unwrap().unwrap();
+    assert!(
+        std::str::from_utf8(&buffer)
+            .unwrap()
+            .starts_with("[package]")
+    );
+
+    // A foreign manager cannot retire this registration.
+    assert_eq!(
+        other_driver
+            .buffer_group()
+            .evict(&owner1)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+
+    // Evict pool1 and verify bindings are invalidated and bgid is recycled.
+    let pool1_clone = pool1.clone();
+    driver.buffer_group().evict(&owner1).unwrap();
+    assert!(!pool1_clone.is_alive());
+    driver.buffer_group().evict(&owner1).unwrap(); // idempotent
+
+    let pool3 = driver
+        .buffer_group()
+        .claim(BufferPoolConfig::new().size(4).buffer_len(2048))
+        .unwrap();
+    assert_ne!(pool3.as_pool(), pool1);
+
+    // BufferRef outliving an evicted pool safely deallocates on drop.
+    driver.buffer_group().evict(&owner2).unwrap();
+    drop(buffer);
+}
