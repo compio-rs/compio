@@ -6,12 +6,14 @@ use socket2::SockAddr;
 
 use crate::{
     AsFd, BufferPool, BufferRef,
+    buffer_pool::BufferPoolLease,
     op::{RecvMsg, TakeBuffer},
     sys::op::{Read, ReadAt, Recv, RecvFrom},
 };
 
 /// Read a file at specified position into managed buffer.
 pub struct ReadManagedAt<S> {
+    pub(crate) pool: BufferPoolLease,
     pub(crate) op: ReadAt<BufferRef, S>,
 }
 
@@ -19,6 +21,7 @@ impl<S> ReadManagedAt<S> {
     /// Create [`ReadManagedAt`].
     pub fn new(fd: S, offset: u64, pool: &BufferPool, len: usize) -> io::Result<Self> {
         Ok(Self {
+            pool: pool.lease()?,
             op: ReadAt::new(fd, offset, pool.pop()?.with_capacity(len)),
         })
     }
@@ -34,6 +37,7 @@ impl<S> TakeBuffer for ReadManagedAt<S> {
 
 /// Read a file into managed buffer.
 pub struct ReadManaged<S> {
+    pub(crate) pool: BufferPoolLease,
     pub(crate) op: Read<BufferRef, S>,
 }
 
@@ -41,6 +45,7 @@ impl<S> ReadManaged<S> {
     /// Create [`ReadManaged`].
     pub fn new(fd: S, pool: &BufferPool, len: usize) -> io::Result<Self> {
         Ok(Self {
+            pool: pool.lease()?,
             op: Read::new(fd, pool.pop()?.with_capacity(len)),
         })
     }
@@ -59,6 +64,7 @@ impl<S> TakeBuffer for ReadManaged<S> {
 /// It is only used for socket operations. If you want to read from a pipe,
 /// use [`ReadManaged`].
 pub struct RecvManaged<S> {
+    pub(crate) pool: BufferPoolLease,
     pub(crate) op: Recv<BufferRef, S>,
 }
 
@@ -66,6 +72,7 @@ impl<S> RecvManaged<S> {
     /// Create [`RecvManaged`].
     pub fn new(fd: S, pool: &BufferPool, len: usize, flags: RecvFlags) -> io::Result<Self> {
         Ok(Self {
+            pool: pool.lease()?,
             op: Recv::new(fd, pool.pop()?.with_capacity(len), flags),
         })
     }
@@ -81,6 +88,7 @@ impl<S> TakeBuffer for RecvManaged<S> {
 
 /// Receive data and source address into managed buffer.
 pub struct RecvFromManaged<S: AsFd> {
+    pub(crate) pool: BufferPoolLease,
     pub(crate) op: RecvFrom<BufferRef, S>,
 }
 
@@ -88,6 +96,7 @@ impl<S: AsFd> RecvFromManaged<S> {
     /// Create [`RecvFromManaged`].
     pub fn new(fd: S, pool: &BufferPool, len: usize, flags: RecvFlags) -> io::Result<Self> {
         Ok(Self {
+            pool: pool.lease()?,
             op: RecvFrom::new(fd, pool.pop()?.with_capacity(len), flags),
         })
     }
@@ -103,6 +112,7 @@ impl<S: AsFd> TakeBuffer for RecvFromManaged<S> {
 
 /// Receive data into managed buffer, and ancillary data into control buffer.
 pub struct RecvMsgManaged<C: IoBufMut, S: AsFd> {
+    pub(crate) pool: BufferPoolLease,
     pub(crate) op: RecvMsg<[BufferRef; 1], C, S>,
 }
 
@@ -116,6 +126,7 @@ impl<C: IoBufMut, S: AsFd> RecvMsgManaged<C, S> {
         flags: RecvFlags,
     ) -> io::Result<Self> {
         Ok(Self {
+            pool: pool.lease()?,
             op: RecvMsg::new(fd, [pool.pop()?.with_capacity(len)], control, flags),
         })
     }

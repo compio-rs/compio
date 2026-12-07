@@ -274,7 +274,7 @@ async fn test_uds_recv_multi() {
 
 #[compio_macros::test(with_proactor(buffer_pool_buffer_len = 256))]
 async fn test_udp_recv_msg_multi_with_custom_buffer_pool() {
-    use compio_runtime::{BufferPoolConfig, Runtime};
+    use compio_runtime::{BufferPoolConfig, BufferPoolExt as _, Runtime};
 
     let rt = Runtime::current();
     let pool = rt
@@ -295,7 +295,7 @@ async fn test_udp_recv_msg_multi_with_custom_buffer_pool() {
     .detach();
 
     let result = {
-        let mut stream = connected.with_buffer_pool(&pool).recv_msg_multi(64);
+        let mut stream = connected.recv_msg_multi(64).with_buffer_pool(&pool);
         stream.next().await.unwrap().unwrap()
     };
     assert_eq!(result.data(), expected.as_slice());
@@ -303,5 +303,5 @@ async fn test_udp_recv_msg_multi_with_custom_buffer_pool() {
     assert!(!result.flags().contains(ReturnFlags::TRUNC));
 
     drop(result);
-    rt.buffer_group().evict(pool).unwrap();
+    rt.buffer_group().evict(&pool).unwrap();
 }

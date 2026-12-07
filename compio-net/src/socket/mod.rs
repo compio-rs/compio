@@ -15,8 +15,8 @@ use compio_driver::op::Disconnect;
 #[cfg(unix)]
 use compio_driver::op::{Bind, CreateSocket, Listen, ShutdownSocket};
 use compio_driver::{
-    AsFd, AsRawFd, BorrowedFd, BufferPool, BufferRef, OpCode, RawFd, ResultTakeBuffer, SharedFd,
-    TakeBuffer, ToSharedFd,
+    AsFd, AsRawFd, BorrowedFd, BufferRef, OpCode, RawFd, ResultTakeBuffer, SharedFd, TakeBuffer,
+    ToSharedFd,
     op::{
         Accept, BufResultExt, CloseSocket, Connect, Recv, RecvFlags, RecvFrom, RecvFromManaged,
         RecvFromMulti, RecvFromMultiResult, RecvFromVectored, RecvManaged, RecvMsg, RecvMsgManaged,
@@ -299,19 +299,10 @@ impl Socket {
         len: usize,
         flags: RecvFlags,
     ) -> io::Result<Option<BufferRef>> {
-        let pool = Runtime::with_current(|rt| rt.buffer_pool())?;
-        self.recv_managed_with_pool(&pool, len, flags).await
-    }
-
-    pub async fn recv_managed_with_pool(
-        &self,
-        pool: &BufferPool,
-        len: usize,
-        flags: RecvFlags,
-    ) -> io::Result<Option<BufferRef>> {
         let fd = self.to_shared_fd();
         let (res, extra) = Runtime::with_current(|rt| {
-            let op = RecvManaged::new(fd, pool, len, flags)?;
+            let buffer_pool = rt.buffer_pool()?;
+            let op = RecvManaged::new(fd, &buffer_pool, len, flags)?;
             io::Result::Ok(rt.submit(op).with_extra())
         })?
         .await;
@@ -326,31 +317,10 @@ impl Socket {
         len: usize,
         flags: RecvFlags,
     ) -> impl Stream<Item = io::Result<BufferRef>> {
-        self.recv_multi_inner(None, len, flags)
-    }
-
-    pub fn recv_multi_with_pool(
-        &self,
-        pool: &BufferPool,
-        len: usize,
-        flags: RecvFlags,
-    ) -> impl Stream<Item = io::Result<BufferRef>> + use<> {
-        self.recv_multi_inner(Some(pool.clone()), len, flags)
-    }
-
-    fn recv_multi_inner(
-        &self,
-        pool: Option<BufferPool>,
-        len: usize,
-        flags: RecvFlags,
-    ) -> impl Stream<Item = io::Result<BufferRef>> + use<> {
         let fd = self.to_shared_fd();
         let rt = Runtime::current();
         SubmitMultiStream::new(move || {
-            let buffer_pool = match &pool {
-                Some(pool) => pool.clone(),
-                None => rt.buffer_pool()?,
-            };
+            let buffer_pool = rt.buffer_pool()?;
             let op = RecvMulti::new(fd.clone(), &buffer_pool, len, flags)?;
             Ok(rt.submit_multi(op).into_managed(buffer_pool))
         })
@@ -419,19 +389,10 @@ impl Socket {
         len: usize,
         flags: RecvFlags,
     ) -> io::Result<Option<(BufferRef, Option<SockAddr>)>> {
-        let pool = Runtime::with_current(|rt| rt.buffer_pool())?;
-        self.recv_from_managed_with_pool(&pool, len, flags).await
-    }
-
-    pub async fn recv_from_managed_with_pool(
-        &self,
-        pool: &BufferPool,
-        len: usize,
-        flags: RecvFlags,
-    ) -> io::Result<Option<(BufferRef, Option<SockAddr>)>> {
         let fd = self.to_shared_fd();
         let (inner, extra) = Runtime::with_current(|rt| {
-            let op = RecvFromManaged::new(fd, pool, len, flags)?;
+            let buffer_pool = rt.buffer_pool()?;
+            let op = RecvFromManaged::new(fd, &buffer_pool, len, flags)?;
             io::Result::Ok(rt.submit(op).with_extra())
         })?
         .await;
@@ -456,29 +417,10 @@ impl Socket {
         &self,
         flags: RecvFlags,
     ) -> impl Stream<Item = io::Result<RecvFromMultiResult>> {
-        self.recv_from_multi_inner(None, flags)
-    }
-
-    pub fn recv_from_multi_with_pool(
-        &self,
-        pool: &BufferPool,
-        flags: RecvFlags,
-    ) -> impl Stream<Item = io::Result<RecvFromMultiResult>> + use<> {
-        self.recv_from_multi_inner(Some(pool.clone()), flags)
-    }
-
-    fn recv_from_multi_inner(
-        &self,
-        pool: Option<BufferPool>,
-        flags: RecvFlags,
-    ) -> impl Stream<Item = io::Result<RecvFromMultiResult>> + use<> {
         let fd = self.to_shared_fd();
         let rt = Runtime::current();
         SubmitMultiStream::new(move || {
-            let buffer_pool = match &pool {
-                Some(pool) => pool.clone(),
-                None => rt.buffer_pool()?,
-            };
+            let buffer_pool = rt.buffer_pool()?;
             let op = RecvFromMulti::new(fd.clone(), &buffer_pool, flags)?;
             Ok(rt.submit_multi(op).into_managed(buffer_pool))
         })
@@ -515,21 +457,10 @@ impl Socket {
         control: C,
         flags: RecvFlags,
     ) -> io::Result<Option<(BufferRef, C, Option<SockAddr>, ReturnFlags)>> {
-        let pool = Runtime::with_current(|rt| rt.buffer_pool())?;
-        self.recv_msg_managed_with_pool(&pool, len, control, flags)
-            .await
-    }
-
-    pub async fn recv_msg_managed_with_pool<C: IoBufMut>(
-        &self,
-        pool: &BufferPool,
-        len: usize,
-        control: C,
-        flags: RecvFlags,
-    ) -> io::Result<Option<(BufferRef, C, Option<SockAddr>, ReturnFlags)>> {
         let fd = self.to_shared_fd();
         let (inner, extra) = Runtime::with_current(|rt| {
-            let op = RecvMsgManaged::new(fd, pool, len, control, flags)?;
+            let buffer_pool = rt.buffer_pool()?;
+            let op = RecvMsgManaged::new(fd, &buffer_pool, len, control, flags)?;
             io::Result::Ok(rt.submit(op).with_extra())
         })?
         .await;
@@ -556,31 +487,10 @@ impl Socket {
         control_len: usize,
         flags: RecvFlags,
     ) -> impl Stream<Item = io::Result<RecvMsgMultiResult>> {
-        self.recv_msg_multi_inner(None, control_len, flags)
-    }
-
-    pub fn recv_msg_multi_with_pool(
-        &self,
-        pool: &BufferPool,
-        control_len: usize,
-        flags: RecvFlags,
-    ) -> impl Stream<Item = io::Result<RecvMsgMultiResult>> + use<> {
-        self.recv_msg_multi_inner(Some(pool.clone()), control_len, flags)
-    }
-
-    fn recv_msg_multi_inner(
-        &self,
-        pool: Option<BufferPool>,
-        control_len: usize,
-        flags: RecvFlags,
-    ) -> impl Stream<Item = io::Result<RecvMsgMultiResult>> + use<> {
         let fd = self.to_shared_fd();
         let rt = Runtime::current();
         SubmitMultiStream::new(move || {
-            let buffer_pool = match &pool {
-                Some(pool) => pool.clone(),
-                None => rt.buffer_pool()?,
-            };
+            let buffer_pool = rt.buffer_pool()?;
             let op = RecvMsgMulti::new(fd.clone(), &buffer_pool, control_len, flags)?;
             io::Result::Ok(
                 rt.submit_multi(op)

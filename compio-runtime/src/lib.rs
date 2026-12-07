@@ -47,7 +47,7 @@ use std::{
 
 use compio_buf::{BufResult, IntoInner};
 use compio_driver::{AsRawFd, DriverType, OpCode, Proactor, ProactorBuilder, RawFd, op::Asyncify};
-pub use compio_driver::{BufferGroupId, BufferPool, BufferPoolConfig, ErrorExt};
+pub use compio_driver::{BufferPool, BufferPoolConfig, BufferPoolHandle, ErrorExt};
 use compio_executor::{Executor, ExecutorConfig};
 pub use compio_executor::{JoinError, JoinHandle, ResumeUnwind, SpawnMeta, console};
 use compio_log::{debug, instrument};
@@ -376,17 +376,29 @@ impl Runtime {
         self.timer_runtime.borrow_mut().wake();
     }
 
-    /// Get the default buffer pool of the runtime.
+    /// Get the buffer pool selected by [`WithBufferPool`], or the default pool.
     ///
-    /// This will lazily initialize the pool at the first time it's accessed,
-    /// and future access to the pool will be cheap and infallible.
+    /// The default pool is initialized lazily. A scoped custom pool is
+    /// validated against this runtime's proactor before it is returned.
     pub fn buffer_pool(&self) -> io::Result<BufferPool> {
+        if buffer_pool::CURRENT_BUFFER_POOL.is_set() {
+            return buffer_pool::CURRENT_BUFFER_POOL.with(|pool| {
+                self.driver.borrow().validate_buffer_pool(pool)?;
+                Ok(pool.clone())
+            });
+        }
         self.driver.borrow_mut().buffer_pool()
     }
 
-    /// Access the [`BufferGroup`] managing buffer pools on this runtime.
-    pub fn buffer_group(&self) -> BufferGroup {
-        BufferGroup::new(self.driver.clone())
+    /// Access the buffer pools owned by this runtime.
+    ///
+    /// The manager borrows this runtime only for management calls. Claimed
+    /// handles can be moved into local `'static` tasks without keeping it
+    /// alive.
+    pub fn buffer_group(&self) -> BufferGroup<'_> {
+        BufferGroup {
+            driver: self.driver.as_ref(),
+        }
     }
 
     /// Register file descriptors for fixed-file operations.

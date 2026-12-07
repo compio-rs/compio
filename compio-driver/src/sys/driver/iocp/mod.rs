@@ -42,6 +42,7 @@ pub(crate) struct Driver {
     /// The operations the I/O manager is currently executing.
     in_flight: HashSet<*mut Overlapped>,
     drop_timeout: Duration,
+    shut_down: bool,
     pool: AsyncifyPool,
     completed_tx: Sender<Entry>,
     completed_rx: Receiver<Entry>,
@@ -49,6 +50,24 @@ pub(crate) struct Driver {
 }
 
 impl Driver {
+    pub(crate) fn shutdown(&mut self) {
+        if std::mem::replace(&mut self.shut_down, true) {
+            return;
+        }
+        CancelOnDrop::shutdown(self, self.drop_timeout);
+        let mut leaked = 0;
+        for (key, w) in std::mem::take(&mut self.waits) {
+            if w.cancel_for_drop() {
+                drop(unsafe { ErasedKey::from_raw(key) });
+            } else {
+                leaked += 1;
+            }
+        }
+        if leaked > 0 {
+            warn!("leaking {leaked} pending IOCP event wait(s) on driver drop");
+        }
+    }
+
     pub fn new(builder: &ProactorBuilder) -> io::Result<Self> {
         instrument!(compio_log::Level::TRACE, "new", ?builder);
 
@@ -65,6 +84,7 @@ impl Driver {
             waits: HashMap::default(),
             in_flight: HashSet::default(),
             drop_timeout: builder.drop_timeout,
+            shut_down: false,
             pool: builder.create_or_get_thread_pool(),
             _local_marker: PhantomData,
         })
@@ -311,20 +331,7 @@ impl CancelOnDrop for Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        let timeout = self.drop_timeout;
-        self.shutdown(timeout);
-
-        let mut leaked = 0;
-        for (key, w) in std::mem::take(&mut self.waits) {
-            if w.cancel_for_drop() {
-                drop(unsafe { ErasedKey::from_raw(key) });
-            } else {
-                leaked += 1;
-            }
-        }
-        if leaked > 0 {
-            warn!("leaking {leaked} pending IOCP event wait(s) on driver drop");
-        }
+        self.shutdown();
     }
 }
 

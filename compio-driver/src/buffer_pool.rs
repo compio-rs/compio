@@ -1,6 +1,6 @@
 use std::{
     borrow::Borrow,
-    cell::UnsafeCell,
+    cell::{Cell, UnsafeCell},
     fmt::Debug,
     io,
     mem::{self, MaybeUninit},
@@ -64,17 +64,6 @@ impl BufferAlloc {
     }
 }
 
-/// Unique identifier of a buffer pool within a [`Proactor`](crate::Proactor).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BufferGroupId(pub(crate) u16);
-
-impl BufferGroupId {
-    /// Return the raw `u16` buffer group id.
-    pub const fn as_u16(self) -> u16 {
-        self.0
-    }
-}
-
 /// Configuration for creating a [`BufferPool`].
 #[derive(Debug, Clone)]
 pub struct BufferPoolConfig {
@@ -116,6 +105,8 @@ impl BufferPoolConfig {
     }
 
     /// Flags for initializing the buffer pool (io-uring only).
+    ///
+    /// Incremental buffer rings (`IOU_PBUF_RING_INC`) are not supported.
     pub fn flags(mut self, flags: u16) -> Self {
         self.flags = flags;
         self
@@ -174,8 +165,11 @@ pub struct BufferRef {
     buffer_id: u16,
 }
 
-#[repr(transparent)]
 struct Shared {
+    alive: Cell<bool>,
+    retired: Cell<bool>,
+    queued: Cell<bool>,
+    retire_dirty: Rc<Cell<bool>>,
     inner: UnsafeCell<Inner>,
 }
 
@@ -201,7 +195,15 @@ impl BufferPoolRoot {
         driver: &mut crate::Driver,
         bgid: u16,
         config: &BufferPoolConfig,
+        retire_dirty: Rc<Cell<bool>>,
     ) -> io::Result<Self> {
+        #[cfg(io_uring)]
+        if config.flags & io_uring::types::IOU_PBUF_RING_INC as u16 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Incremental buffer rings are not supported",
+            ));
+        }
         if config.size == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -240,6 +242,10 @@ impl BufferPoolRoot {
 
         Ok(Self {
             shared: Shared {
+                alive: Cell::new(true),
+                retired: Cell::new(false),
+                queued: Cell::new(false),
+                retire_dirty,
                 inner: Inner {
                     alloc,
                     ctrl,
@@ -291,9 +297,7 @@ impl BufferPoolRoot {
     }
 
     pub(crate) fn matches(&self, pool: &BufferPool) -> bool {
-        pool.shared
-            .upgrade()
-            .is_some_and(|shared| Rc::ptr_eq(&self.shared, &shared))
+        Weak::ptr_eq(&Rc::downgrade(&self.shared), &pool.shared)
     }
 
     pub(crate) fn is_unique(&self) -> bool {
@@ -309,6 +313,8 @@ pub(crate) struct BufferGroupState {
     default_pool: Option<BufferPoolRoot>,
     pools: Vec<Option<BufferPoolRoot>>,
     free_ids: Vec<u16>,
+    retired_ids: Vec<u16>,
+    retire_dirty: Rc<Cell<bool>>,
 }
 
 impl BufferGroupState {
@@ -322,6 +328,8 @@ impl BufferGroupState {
             default_pool: None,
             pools: Vec::new(),
             free_ids: Vec::new(),
+            retired_ids: Vec::new(),
+            retire_dirty: Rc::new(Cell::new(false)),
         }
     }
 
@@ -332,6 +340,7 @@ impl BufferGroupState {
                 driver,
                 Self::DEFAULT_BGID,
                 &self.default_config,
+                self.retire_dirty.clone(),
             )?),
         };
         Ok(root.get_pool(Self::DEFAULT_BGID, self.proactor_id))
@@ -341,172 +350,213 @@ impl BufferGroupState {
         &mut self,
         driver: &mut crate::Driver,
         config: &BufferPoolConfig,
-    ) -> io::Result<BufferPool> {
-        let (bgid, slot_idx, from_free_list) = if let Some(bgid) = self.free_ids.pop() {
-            (bgid, (bgid - Self::FIRST_CUSTOM_BGID) as usize, true)
-        } else {
-            let slot_idx = self.pools.len();
-            let bgid = u16::try_from(slot_idx + Self::FIRST_CUSTOM_BGID as usize)
-                .map_err(|_| io::Error::other("buffer group id exhausted"))?;
-            (bgid, slot_idx, false)
-        };
-
-        let root = match BufferPoolRoot::new(driver, bgid, config) {
-            Ok(root) => root,
-            Err(err) => {
-                if from_free_list {
-                    self.free_ids.push(bgid);
-                }
-                return Err(err);
-            }
-        };
-
+    ) -> io::Result<BufferPoolHandle> {
+        let slot_idx = self.free_ids.last().map_or(self.pools.len(), |id| {
+            (id - Self::FIRST_CUSTOM_BGID) as usize
+        });
+        let bgid = u16::try_from(slot_idx + Self::FIRST_CUSTOM_BGID as usize)
+            .map_err(|_| io::Error::other("buffer group id exhausted"))?;
+        let root = BufferPoolRoot::new(driver, bgid, config, self.retire_dirty.clone())?;
         let pool = root.get_pool(bgid, self.proactor_id);
         if slot_idx < self.pools.len() {
+            self.free_ids.pop();
             self.pools[slot_idx] = Some(root);
         } else {
             self.pools.push(Some(root));
         }
-        Ok(pool)
+        Ok(BufferPoolHandle { pool })
     }
 
-    pub(crate) fn evict(
-        &mut self,
-        driver: &mut crate::Driver,
-        pool: BufferPool,
-    ) -> io::Result<()> {
+    pub(crate) fn validate(&self, pool: &BufferPool) -> io::Result<()> {
         if pool.proactor_id != self.proactor_id {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "BufferPool does not belong to this proactor",
             ));
         }
-        if pool.bgid == Self::DEFAULT_BGID {
+        let root = if pool.bgid == Self::DEFAULT_BGID {
+            self.default_pool.as_ref()
+        } else {
+            pool.bgid
+                .checked_sub(Self::FIRST_CUSTOM_BGID)
+                .and_then(|index| self.pools.get(index as usize))
+                .and_then(Option::as_ref)
+        };
+        if root.is_none_or(|root| !root.matches(pool)) {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Cannot evict the default buffer pool",
+                io::ErrorKind::NotFound,
+                "Buffer pool evicted",
             ));
         }
-        let Some(slot_idx) = pool.bgid.checked_sub(Self::FIRST_CUSTOM_BGID).map(usize::from) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Invalid buffer pool id",
-            ));
-        };
-        let Some(slot) = self.pools.get_mut(slot_idx) else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "BufferPool not found or already evicted",
-            ));
-        };
-        let Some(root) = slot.as_mut() else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "BufferPool not found or already evicted",
-            ));
-        };
-        if !root.matches(&pool) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "BufferPool has already been evicted",
-            ));
-        }
-
-        // SAFETY: `root` is immediately dropped on success.
-        unsafe { root.release(driver) }?;
-        *slot = None;
-        self.free_ids.push(pool.bgid);
+        pool.active_shared()?;
         Ok(())
     }
 
-    pub(crate) fn release_all(&mut self, driver: &mut crate::Driver) {
-        if let Some(mut root) = self.default_pool.take() {
-            debug_assert!(root.is_unique());
-            _ = unsafe { root.release(driver) };
+    pub(crate) fn reap(&mut self, driver: &mut crate::Driver) -> io::Result<()> {
+        if self.retire_dirty.replace(false) {
+            for (index, root) in self.pools.iter().enumerate() {
+                if let Some(root) = root
+                    && root.shared.retired.get()
+                    && !root.shared.queued.replace(true)
+                {
+                    self.retired_ids
+                        .push(index as u16 + Self::FIRST_CUSTOM_BGID);
+                }
+            }
         }
-        for mut root in self.pools.drain(..).flatten() {
-            debug_assert!(root.is_unique());
-            _ = unsafe { root.release(driver) };
+        let mut error = None;
+        self.retired_ids.retain(|&bgid| {
+            let slot = &mut self.pools[(bgid - Self::FIRST_CUSTOM_BGID) as usize];
+            let root = slot.as_mut().expect("retired pool must exist");
+            if root.is_unique() {
+                // No operation can still select from this ring. Failed releases
+                // retain both the root and bgid for the next driver entry.
+                match unsafe { root.release(driver) } {
+                    Ok(()) => {
+                        *slot = None;
+                        self.free_ids.push(bgid);
+                        return false;
+                    }
+                    Err(err) => {
+                        _ = error.get_or_insert(err);
+                    }
+                }
+            }
+            true
+        });
+        error.map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn release_all(&mut self, driver: &mut crate::Driver) {
+        for mut root in self
+            .default_pool
+            .take()
+            .into_iter()
+            .chain(self.pools.drain(..).flatten())
+        {
+            root.shared.retired.set(true);
+            // A timed-out shutdown or an operation still owned by the caller
+            // can retain a lease. Leak its ring and available buffers rather
+            // than freeing memory that may still be used by the kernel.
+            if root.is_unique() {
+                _ = unsafe { root.release(driver) };
+            }
         }
         self.free_ids.clear();
+        self.retired_ids.clear();
     }
 }
 
-/// Proactor-level manager for multiple [`BufferPool`]s.
+/// A short-lived view of the buffer pools owned by a proactor.
 pub struct BufferGroup<'a> {
-    driver: &'a mut crate::Driver,
-    state: &'a mut BufferGroupState,
+    pub(crate) driver: &'a mut crate::Driver,
+    pub(crate) state: &'a mut BufferGroupState,
 }
 
-impl<'a> BufferGroup<'a> {
-    pub(crate) fn new(driver: &'a mut crate::Driver, state: &'a mut BufferGroupState) -> Self {
-        Self { driver, state }
-    }
-
-    /// Get the default [`BufferPool`] (lazily initialized).
-    pub fn default_pool(&mut self) -> io::Result<BufferPool> {
-        self.state.default_pool(self.driver)
-    }
-
-    /// Claim and register a new custom [`BufferPool`] with the given config.
-    pub fn claim(&mut self, config: impl Borrow<BufferPoolConfig>) -> io::Result<BufferPool> {
+impl BufferGroup<'_> {
+    /// Claim a custom pool. Dropping the returned handle retires the pool.
+    pub fn claim(&mut self, config: impl Borrow<BufferPoolConfig>) -> io::Result<BufferPoolHandle> {
+        self.state.reap(self.driver)?;
         self.state.claim(self.driver, config.borrow())
     }
 
-    /// Evict a previously claimed [`BufferPool`], releasing its resources and
-    /// invalidating any existing bindings to it.
-    pub fn evict(&mut self, pool: BufferPool) -> io::Result<()> {
-        self.state.evict(self.driver, pool)
+    /// Retire a pool and reclaim it once its operations have drained.
+    ///
+    /// This is idempotent for a handle from this proactor. A cleanup error
+    /// leaves the pool retired and registered so a later driver entry can
+    /// retry.
+    pub fn evict(&mut self, pool: &BufferPoolHandle) -> io::Result<()> {
+        if pool.pool.proactor_id != self.state.proactor_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Buffer pool belongs to another proactor",
+            ));
+        }
+        pool.retire();
+        self.state.reap(self.driver)
     }
 }
 
+/// The unique registration handle returned by [`BufferGroup::claim`].
+///
+/// It does not keep the proactor alive. Dropping it rejects new operations;
+/// the proactor releases the pool after existing operations have drained.
+/// Use [`Self::as_pool`] to access the cloneable, non-owning pool view.
+#[derive(Debug)]
+#[must_use = "dropping the handle retires the buffer pool"]
+pub struct BufferPoolHandle {
+    pool: BufferPool,
+}
+
+impl BufferPoolHandle {
+    /// Borrow the non-owning pool view, without transferring retirement
+    /// authority.
+    pub fn as_pool(&self) -> &BufferPool {
+        &self.pool
+    }
+
+    fn retire(&self) {
+        if let Some(shared) = self.pool.shared.upgrade()
+            && shared.alive.get()
+            && !shared.retired.replace(true)
+        {
+            shared.retire_dirty.set(true);
+        }
+    }
+}
+
+impl Drop for BufferPoolHandle {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
+impl Drop for BufferPoolRoot {
+    fn drop(&mut self) {
+        self.shared.alive.set(false);
+    }
+}
+
+/// Keeps a pool registered while a managed operation may still use it.
+/// This lives in the operation itself, so queued multishot completions and
+/// asynchronous cancellation keep the lease until they have been released.
+pub(crate) struct BufferPoolLease {
+    pool: BufferPool,
+    _shared: Rc<Shared>,
+}
+
+impl Deref for BufferPoolLease {
+    type Target = BufferPool;
+
+    fn deref(&self) -> &Self::Target {
+        &self.pool
+    }
+}
+
+impl PartialEq for BufferPool {
+    fn eq(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.shared, &other.shared)
+    }
+}
+
+impl Eq for BufferPool {}
+
 impl Debug for BufferPool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(shared) = self.shared.upgrade() {
-            f.debug_struct("BufferPool")
-                .field("shared", &shared)
-                .finish()
-        } else {
-            f.debug_struct("BufferPool")
-                .field("shared", &"<dropped>")
-                .finish()
-        }
+        f.debug_struct("BufferPool")
+            .field("shared", &self.shared.upgrade())
+            .finish()
     }
 }
 
 impl Debug for Shared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        struct Buf {
-            ptr: BufPtr,
-        }
-
-        impl Debug for Buf {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "Buf<{:p}>", self.ptr)
-            }
-        }
-
-        struct BuffersDebug<'a> {
-            buffers: &'a [Slot],
-        }
-
-        impl Debug for BuffersDebug<'_> {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.debug_list()
-                    .entries(self.buffers.iter().map(|buf| buf.map(|ptr| Buf { ptr })))
-                    .finish()
-            }
-        }
-
         unsafe {
             self.with(|inner| {
-                let buffers = BuffersDebug {
-                    buffers: &inner.bufs,
-                };
                 f.debug_struct("Shared")
                     .field("control", &inner.ctrl)
                     .field("size", &inner.size)
-                    .field("buffers", &buffers)
+                    .field("buffers", &inner.bufs)
                     .finish()
             })
         }
@@ -521,7 +571,8 @@ impl BufferPool {
     ///
     /// [`Unsupported`]: io::ErrorKind::Unsupported
     pub fn pop(&self) -> io::Result<BufferRef> {
-        let buffer_id = unsafe { self.with(|inner| inner.ctrl.pop()) }??;
+        let shared = self.active_shared()?;
+        let buffer_id = unsafe { shared.with(|inner| inner.ctrl.pop()) }?;
 
         Ok(self.take(buffer_id)?.expect("Buffer should be available"))
     }
@@ -561,8 +612,32 @@ impl BufferPool {
     }
 
     fn shared(&self) -> io::Result<Rc<Shared>> {
-        self.shared.upgrade().ok_or_else(|| {
-            io::Error::other("The buffer pool has been evicted or the driver has been dropped")
+        self.shared
+            .upgrade()
+            .filter(|shared| shared.alive.get())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "The buffer pool's driver has been dropped",
+                )
+            })
+    }
+
+    fn active_shared(&self) -> io::Result<Rc<Shared>> {
+        let shared = self.shared()?;
+        if shared.retired.get() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "The buffer pool has been evicted",
+            ));
+        }
+        Ok(shared)
+    }
+
+    pub(crate) fn lease(&self) -> io::Result<BufferPoolLease> {
+        Ok(BufferPoolLease {
+            pool: self.clone(),
+            _shared: self.active_shared()?,
         })
     }
 
@@ -576,15 +651,9 @@ impl BufferPool {
         Ok(unsafe { self.shared()?.with(f) })
     }
 
-    /// Return the [`BufferGroupId`] of this buffer pool.
-    pub fn id(&self) -> BufferGroupId {
-        BufferGroupId(self.bgid)
-    }
-
-    /// Return whether this buffer pool is still active (not evicted and driver
-    /// still alive).
+    /// Return whether the pool accepts new operations and its driver is alive.
     pub fn is_alive(&self) -> bool {
-        self.shared.strong_count() > 0
+        self.active_shared().is_ok()
     }
 
     /// Return the byte length of each buffer in this pool.
@@ -600,13 +669,13 @@ impl BufferPool {
     /// Get the group id of this buffer pool.
     #[cfg(io_uring)]
     pub(crate) fn buffer_group(&self) -> io::Result<u16> {
-        unsafe { self.with(|i| i.ctrl.buffer_group()) }
+        Ok(unsafe { self.active_shared()?.with(|i| i.ctrl.buffer_group()) })
     }
 
     /// Test if the buffer pool is an io_uring one.
     #[cfg(fusion)]
     pub fn is_io_uring(&self) -> io::Result<bool> {
-        unsafe { self.with(|inner| inner.ctrl.is_io_uring()) }
+        Ok(unsafe { self.active_shared()?.with(|inner| inner.ctrl.is_io_uring()) })
     }
 }
 
@@ -631,6 +700,10 @@ impl Shared {
     }
 
     fn reset(&self, buffer_id: u16, ptr: BufPtr) {
+        if !self.alive.get() {
+            unsafe { (self.alloc().deallocate)(ptr, self.len()) };
+            return;
+        }
         unsafe {
             self.with(|inner| {
                 // This method might be called after `BufferPoolRoot::release`.

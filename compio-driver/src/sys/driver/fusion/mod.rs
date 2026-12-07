@@ -21,6 +21,13 @@ pub(crate) enum FuseDriver {
 }
 
 impl Driver {
+    pub(crate) fn shutdown(&mut self) {
+        match &mut self.fuse {
+            FuseDriver::Poll(driver) => driver.shutdown(),
+            FuseDriver::IoUring(driver) => driver.shutdown(),
+        }
+    }
+
     /// Create a new fusion driver with given number of entries
     pub fn new(builder: &ProactorBuilder) -> io::Result<Self> {
         let (ty, fallback) = match &builder.driver_type {
