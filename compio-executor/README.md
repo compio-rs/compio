@@ -10,7 +10,7 @@
 
 [![MIT licensed](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/compio-rs/compio/blob/master/LICENSE)
 [![crates.io](https://img.shields.io/crates/v/compio-executor)](https://crates.io/crates/compio-executor)
-[![docs.rs](https://img.shields.io/badge/docs.rs-compio--runtime-latest)](https://docs.rs/compio-executor)
+[![docs.rs](https://img.shields.io/badge/docs.rs-compio--executor-latest)](https://docs.rs/compio-executor)
 [![Check](https://github.com/compio-rs/compio/actions/workflows/ci_check.yml/badge.svg)](https://github.com/compio-rs/compio/actions/workflows/ci_check.yml)
 [![Test](https://github.com/compio-rs/compio/actions/workflows/ci_test.yml/badge.svg)](https://github.com/compio-rs/compio/actions/workflows/ci_test.yml)
 
