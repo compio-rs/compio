@@ -5,8 +5,10 @@ use std::{
 
 use compio_buf::{BufResult, IoBuf, bytes::Bytes};
 use compio_io::AsyncWrite;
-use futures_util::{future::poll_fn, ready};
-use quinn_proto::{ClosedStream, FinishError, StreamId, VarInt, Written};
+use futures_util::future::poll_fn;
+#[cfg(any(feature = "h3", feature = "io-compat"))]
+use futures_util::ready;
+use noq_proto::{ClosedStream, FinishError, StreamId, VarInt};
 use thiserror::Error;
 
 use crate::{ConnectionError, ConnectionInner, sync::shared::Shared};
@@ -160,7 +162,7 @@ impl SendStream {
 
     fn execute_poll_write<F, R>(&mut self, cx: &mut Context, f: F) -> Poll<Result<R, WriteError>>
     where
-        F: FnOnce(quinn_proto::SendStream) -> Result<R, quinn_proto::WriteError>,
+        F: FnOnce(noq_proto::SendStream) -> Result<R, noq_proto::WriteError>,
     {
         let mut state = self.conn.try_state()?;
         if self.is_0rtt && !state.check_0rtt() {
@@ -181,34 +183,35 @@ impl SendStream {
         }
     }
 
-    /// Write chunks to the stream.
+    /// Write chunks to the stream, returning the number of bytes written.
     ///
-    /// Yields the number of bytes and chunks written on success.
-    /// Congestion and flow control may cause this to be shorter than
-    /// `buf.len()`, indicating that only a prefix of `bufs` was written.
+    /// Congestion and flow control may limit the write to a prefix.
+    /// On success, `bufs` is advanced past fully written chunks. A partially
+    /// written chunk at the front contains only its unwritten suffix.
     ///
     /// This operation is cancel-safe.
-    pub async fn write_chunks(&mut self, bufs: &mut [Bytes]) -> Result<Written, WriteError> {
+    pub async fn write_many_chunks(
+        &mut self,
+        bufs: &mut &mut [Bytes],
+    ) -> Result<usize, WriteError> {
         poll_fn(|cx| self.execute_poll_write(cx, |mut stream| stream.write_chunks(bufs))).await
+    }
+
+    /// Write a single chunk to the stream in its entirety.
+    ///
+    /// This operation is *not* cancel-safe.
+    pub async fn write_chunk(&mut self, buf: Bytes) -> Result<(), WriteError> {
+        self.write_all_chunks(&mut [buf]).await
     }
 
     /// Convenience method to write an entire list of chunks to the stream.
     ///
     /// This operation is *not* cancel-safe.
-    pub async fn write_all_chunks(&mut self, bufs: &mut [Bytes]) -> Result<(), WriteError> {
-        let mut chunks = 0;
-        poll_fn(|cx| {
-            loop {
-                if chunks == bufs.len() {
-                    return Poll::Ready(Ok(()));
-                }
-                let written = ready!(self.execute_poll_write(cx, |mut stream| {
-                    stream.write_chunks(&mut bufs[chunks..])
-                }))?;
-                chunks += written.chunks;
-            }
-        })
-        .await
+    pub async fn write_all_chunks(&mut self, mut bufs: &mut [Bytes]) -> Result<(), WriteError> {
+        while !bufs.is_empty() {
+            self.write_many_chunks(&mut bufs).await?;
+        }
+        Ok(())
     }
 
     /// Convert this stream into a [`futures_util`] compatible stream.
@@ -271,11 +274,11 @@ pub enum WriteError {
     NotReady,
 }
 
-impl TryFrom<quinn_proto::WriteError> for WriteError {
+impl TryFrom<noq_proto::WriteError> for WriteError {
     type Error = ();
 
-    fn try_from(value: quinn_proto::WriteError) -> Result<Self, Self::Error> {
-        use quinn_proto::WriteError::*;
+    fn try_from(value: noq_proto::WriteError) -> Result<Self, Self::Error> {
+        use noq_proto::WriteError::*;
         match value {
             Stopped(e) => Ok(Self::Stopped(e)),
             ClosedStream => Ok(Self::ClosedStream),

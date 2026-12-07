@@ -24,8 +24,9 @@ async fn main() {
 
     while let Some(incoming) = endpoint.wait_incoming().await {
         compio_runtime::spawn(async move {
+            let remote_address = incoming.remote_address();
             let conn = incoming.await.unwrap();
-            println!("Accepted connection from {}", conn.remote_address());
+            println!("Accepted connection from {remote_address}");
 
             let mut conn = compio_quic::h3::server::builder()
                 .build::<_, Bytes>(conn)
