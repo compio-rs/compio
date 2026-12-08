@@ -87,7 +87,7 @@ tracing = { version = "0.1.41", default-features = false, features = ["std"] }
 tracing-subscriber = "0.3.18"
 webpki-roots = "1.0.0"
 widestring = "1.0.2"
-windows-sys = "0.61.0"
+windows-sys = "0.101.0"
 thiserror = "2.0.3"
 smallvec = "1.13.2"
 synchrony = "0.1.8"
