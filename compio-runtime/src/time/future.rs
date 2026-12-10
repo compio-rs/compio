@@ -3,14 +3,14 @@ use std::{
     pin::Pin,
     rc::Rc,
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use pin_project_lite::pin_project;
 
 use crate::{
     Runtime,
-    time::{Elapsed, TimerRuntime, runtime::TimerKey, sleep_until},
+    time::{Elapsed, Instant, TimerRuntime, runtime::TimerKey, sleep_until},
 };
 
 #[derive(Debug)]
@@ -151,7 +151,7 @@ impl Interval {
             self.first_ticked = true;
             self.start
         } else {
-            let now = Instant::now();
+            let now = super::now();
             let next = now + self.period
                 - Duration::from_nanos(
                     ((now - self.start).as_nanos() % self.period.as_nanos()) as _,

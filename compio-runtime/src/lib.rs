@@ -32,6 +32,8 @@ pub mod fd;
 #[cfg(feature = "time")]
 pub mod time;
 
+#[cfg(feature = "time")]
+use std::sync::Arc;
 use std::{
     cell::RefCell,
     collections::HashSet,
@@ -467,6 +469,8 @@ pub struct RuntimeBuilder {
     thread_affinity: HashSet<usize>,
     local_queue_size: usize,
     event_interval: u32,
+    #[cfg(feature = "time")]
+    clock: Option<time::ClockHandle>,
 }
 
 impl Default for RuntimeBuilder {
@@ -483,6 +487,8 @@ impl RuntimeBuilder {
             event_interval: 61,
             local_queue_size: 64,
             thread_affinity: HashSet::new(),
+            #[cfg(feature = "time")]
+            clock: None,
         }
     }
 
@@ -516,6 +522,13 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Sets a custom [`Clock`](time::Clock) for the runtime's timers.
+    #[cfg(feature = "time")]
+    pub fn clock(&mut self, clock: Arc<dyn time::Clock>) -> &mut Self {
+        self.clock = Some(time::ClockHandle(clock));
+        self
+    }
+
     /// Build [`Runtime`].
     pub fn build(&self) -> io::Result<Runtime> {
         let RuntimeBuilder {
@@ -523,6 +536,8 @@ impl RuntimeBuilder {
             thread_affinity,
             local_queue_size,
             event_interval,
+            #[cfg(feature = "time")]
+            clock,
         } = self;
 
         if !thread_affinity.is_empty() {
@@ -538,7 +553,9 @@ impl RuntimeBuilder {
             executor: Rc::new(executor),
             driver: Rc::new(RefCell::new(driver)),
             #[cfg(feature = "time")]
-            timer_runtime: Rc::new(RefCell::new(TimerRuntime::new())),
+            timer_runtime: Rc::new(RefCell::new(TimerRuntime::new(
+                clock.as_ref().map(|c| c.0.clone()),
+            ))),
         })
     }
 }
