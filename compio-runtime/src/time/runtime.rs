@@ -1,13 +1,12 @@
 use std::{
     collections::BTreeMap,
-    sync::Arc,
     task::{Context, Poll, Waker},
     time::Duration,
 };
 
 use compio_log::{debug, instrument};
 
-use super::{Clock, Instant};
+use super::{ClockHandle, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TimerKey {
@@ -15,24 +14,15 @@ pub(crate) struct TimerKey {
     generation: u64,
 }
 
+#[derive(Debug)]
 pub(crate) struct TimerRuntime {
     generation: u64,
     wheel: BTreeMap<TimerKey, Option<Waker>>,
-    clock: Option<Arc<dyn Clock>>,
-}
-
-impl std::fmt::Debug for TimerRuntime {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TimerRuntime")
-            .field("generation", &self.generation)
-            .field("wheel", &self.wheel)
-            .field("clock", &self.clock.is_some())
-            .finish()
-    }
+    clock: Option<ClockHandle>,
 }
 
 impl TimerRuntime {
-    pub fn new(clock: Option<Arc<dyn Clock>>) -> Self {
+    pub fn new(clock: Option<ClockHandle>) -> Self {
         Self {
             generation: 0,
             wheel: BTreeMap::default(),
@@ -42,7 +32,7 @@ impl TimerRuntime {
 
     pub fn now(&self) -> Instant {
         match &self.clock {
-            Some(clock) => Instant::from_std(clock.now()),
+            Some(clock) => Instant::from_std(clock.0.now()),
             None => Instant::from_std(std::time::Instant::now()),
         }
     }

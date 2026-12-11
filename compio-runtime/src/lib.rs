@@ -553,9 +553,7 @@ impl RuntimeBuilder {
             executor: Rc::new(executor),
             driver: Rc::new(RefCell::new(driver)),
             #[cfg(feature = "time")]
-            timer_runtime: Rc::new(RefCell::new(TimerRuntime::new(
-                clock.as_ref().map(|c| c.0.clone()),
-            ))),
+            timer_runtime: Rc::new(RefCell::new(TimerRuntime::new(clock.clone()))),
         })
     }
 }

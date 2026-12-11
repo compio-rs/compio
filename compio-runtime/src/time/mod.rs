@@ -26,7 +26,7 @@ pub(crate) struct ClockHandle(pub(crate) std::sync::Arc<dyn Clock>);
 
 impl std::fmt::Debug for ClockHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Clock")
+        f.debug_tuple("ClockHandle").finish_non_exhaustive()
     }
 }
 
