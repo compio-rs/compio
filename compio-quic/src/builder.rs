@@ -1,3 +1,5 @@
+#![allow(deprecated)] // FIXME: `builder()` is deprecated in `rustls`.
+
 use std::{future::Future, io, sync::Arc};
 
 use compio_net::ToSocketAddrsAsync;
@@ -238,6 +240,7 @@ mod verifier {
     #[derive(Debug)]
     pub struct SkipServerVerification(WebPkiSupportedAlgorithms);
 
+    #[allow(deprecated)] // FIXME: `ring` is deprecated in `rustls`.
     impl SkipServerVerification {
         pub fn new() -> Self {
             Self(
