@@ -99,7 +99,7 @@ time = ["compio-runtime/time", "runtime"]
 dispatcher = ["dep:compio-dispatcher", "runtime"]
 tls = ["dep:compio-tls"]
 native-tls = ["tls", "compio-tls/native-tls", "compio-ws?/native-tls"]
-rustls = ["tls", "compio-tls/rustls", "compio-ws?/rustls"]
+rustls = ["tls", "compio-tls/rustls", "compio-ws?/rustls", "compio-quic?/rustls"]
 rustls-platform-verifier = [
     "rustls",
     "compio-quic?/platform-verifier",
@@ -184,7 +184,6 @@ windows-gro = ["compio-net?/windows-gro", "compio-quic?/windows-gro"]
 
 # TLS
 py-dynamic-openssl = ["tls", "compio-tls/py-dynamic-openssl"]
-ring = ["tls", "compio-tls/ring", "compio-quic?/ring", "compio-ws?/ring"]
 native-tls-vendored = [
     "compio-tls/native-tls-vendored",
     "compio-ws?/native-tls-vendored",

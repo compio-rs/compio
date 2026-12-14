@@ -8,6 +8,22 @@ use quinn_proto::{
 
 use crate::{Endpoint, endpoint};
 
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::CryptoProvider;
+
+    static AWS_LC: std::sync::LazyLock<Arc<CryptoProvider>> =
+        std::sync::LazyLock::new(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| AWS_LC.clone())
+}
+
+fn client_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
+    rustls::ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("QUIC requires TLS 1.3")
+}
+
 /// Helper to construct an [`Endpoint`] for use with outgoing connections only.
 ///
 /// To get one, call `new_with_xxx` methods.
@@ -67,9 +83,12 @@ impl ClientBuilder<rustls::RootCertStore> {
         self,
         crls: impl IntoIterator<Item = rustls::pki_types::CertificateRevocationListDer<'static>>,
     ) -> Result<ClientBuilder<rustls::ClientConfig>, rustls::client::VerifierBuilderError> {
-        let verifier = rustls::client::WebPkiServerVerifier::builder(Arc::new(self.0))
-            .with_crls(crls)
-            .build()?;
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(self.0),
+            provider(),
+        )
+        .with_crls(crls)
+        .build()?;
         Ok(ClientBuilder::new_with_webpki_verifier(verifier))
     }
 }
@@ -85,10 +104,14 @@ impl ClientBuilder<rustls::ClientConfig> {
     /// Do not verify the server's certificate. It is vulnerable to MITM
     /// attacks, but convenient for testing.
     pub fn new_with_no_server_verification() -> ClientBuilder<rustls::ClientConfig> {
+        let builder = client_builder();
+        let verifier = verifier::SkipServerVerification(
+            builder.crypto_provider().signature_verification_algorithms,
+        );
         ClientBuilder(
-            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            builder
                 .dangerous()
-                .with_custom_certificate_verifier(Arc::new(verifier::SkipServerVerification::new()))
+                .with_custom_certificate_verifier(Arc::new(verifier))
                 .with_no_client_auth(),
         )
     }
@@ -100,7 +123,7 @@ impl ClientBuilder<rustls::ClientConfig> {
         use rustls_platform_verifier::BuilderVerifierExt;
 
         Ok(ClientBuilder(
-            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            client_builder()
                 .with_platform_verifier()?
                 .with_no_client_auth(),
         ))
@@ -111,7 +134,7 @@ impl ClientBuilder<rustls::ClientConfig> {
         roots: rustls::RootCertStore,
     ) -> ClientBuilder<rustls::ClientConfig> {
         ClientBuilder(
-            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            client_builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         )
@@ -122,7 +145,7 @@ impl ClientBuilder<rustls::ClientConfig> {
         verifier: Arc<rustls::client::WebPkiServerVerifier>,
     ) -> ClientBuilder<rustls::ClientConfig> {
         ClientBuilder(
-            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            client_builder()
                 .with_webpki_verifier(verifier)
                 .with_no_client_auth(),
         )
@@ -187,10 +210,10 @@ impl ServerBuilder<rustls::ServerConfig> {
         cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
         key_der: rustls::pki_types::PrivateKeyDer<'static>,
     ) -> Result<Self, rustls::Error> {
-        let server_config =
-            rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-                .with_no_client_auth()
-                .with_single_cert(cert_chain, key_der)?;
+        let server_config = rustls::ServerConfig::builder_with_provider(provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(cert_chain, key_der)?;
         Ok(Self::new_with_rustls_server_config(server_config))
     }
 
@@ -236,21 +259,7 @@ mod verifier {
     };
 
     #[derive(Debug)]
-    pub struct SkipServerVerification(WebPkiSupportedAlgorithms);
-
-    impl SkipServerVerification {
-        pub fn new() -> Self {
-            Self(
-                rustls::crypto::CryptoProvider::get_default()
-                    .map(|provider| provider.signature_verification_algorithms)
-                    .unwrap_or_else(|| {
-                        #[cfg(feature = "ring")]
-                        use rustls::crypto::ring::default_provider;
-                        default_provider().signature_verification_algorithms
-                    }),
-            )
-        }
-    }
+    pub struct SkipServerVerification(pub(super) WebPkiSupportedAlgorithms);
 
     impl ServerCertVerifier for SkipServerVerification {
         fn verify_server_cert(

@@ -36,13 +36,13 @@ jobs:
       matrix:
         setup:
           - os: 'ubuntu-24.04'
-            features: 'sync,ring'
+            features: 'sync,rustls'
             target: 'x86_64-unknown-linux-gnu'
           - os: 'ubuntu-24.04'
-            features: 'polling,sync,ring'
+            features: 'polling,sync,rustls'
             target: 'x86_64-unknown-linux-gnu'
           - os: 'ubuntu-24.04'
-            features: 'polling,sync,ring'
+            features: 'polling,sync,rustls'
             no_default_features: true
             target: 'x86_64-unknown-linux-gnu'
     steps:

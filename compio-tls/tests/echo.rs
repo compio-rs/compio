@@ -91,8 +91,11 @@ async fn rtls() {
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
 
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let acceptor = TlsAcceptor::from(Arc::new(
-        rustls::ServerConfig::builder()
+        rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.der().clone()],
@@ -110,7 +113,9 @@ async fn rtls() {
     store.add(cert.der().clone()).unwrap();
 
     let connector = TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(store)
             .with_no_client_auth(),
     ));
