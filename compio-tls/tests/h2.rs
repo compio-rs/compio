@@ -1,5 +1,7 @@
 //! `h2`, written against `tokio::io`, over `PollFd` sockets and TLS streams.
 
+#![allow(deprecated)] // FIXME: `ring` is deprecated in `rustls`.
+
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,

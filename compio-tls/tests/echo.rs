@@ -82,6 +82,7 @@ async fn native() {
 }
 
 #[cfg(feature = "rustls")]
+#[allow(deprecated)] // FIXME: `builder()` is deprecated in `rustls`.
 #[compio_macros::test]
 async fn rtls() {
     use std::sync::Arc;
