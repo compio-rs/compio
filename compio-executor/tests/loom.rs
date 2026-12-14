@@ -1,13 +1,12 @@
 #![cfg(loom)]
 
 use std::{
-    future::{Future, ready},
+    future::{Future, poll_fn, ready},
     pin::Pin,
     task::{Context, Poll, Waker},
 };
 
 use compio_executor::Executor;
-use compio_log::info;
 use loom::thread;
 
 fn block_on<F: Future + 'static>(exe: &Executor, f: F) -> F::Output {
@@ -116,7 +115,6 @@ fn test_cross_thread_wake() {
 fn test_no_lost_cross_thread_wake() {
     use std::{
         cell::{Cell, RefCell},
-        future::poll_fn,
         rc::Rc,
     };
 
@@ -175,27 +173,27 @@ fn test_no_lost_cross_thread_wake() {
 
 #[test]
 fn test_join_while_complete() {
-    loom::model(|| {
-        let exe = Executor::new();
+    for repoll in [false, true] {
+        loom::model(move || {
+            let exe = Executor::new();
+            let mut handle = exe.spawn(ready(42));
 
-        let handle = exe.spawn(ready(0));
+            let joiner = thread::spawn(move || {
+                let mut repoll = repoll;
+                // Wait for a real wake after Pending. One extra wake exercises
+                // registration with the same waker already in the slot.
+                loom::future::block_on(poll_fn(|cx| {
+                    let res = Pin::new(&mut handle).poll(cx);
+                    if repoll && res.is_pending() {
+                        repoll = false;
+                        cx.waker().wake_by_ref();
+                    }
+                    res
+                }))
+            });
 
-        let thread1 = thread::spawn(move || {
-            let cx = &mut Context::from_waker(Waker::noop());
-            let mut f = std::pin::pin!(handle);
-            loop {
-                info!("Poll from thread 1");
-                if let Poll::Ready(res) = f.as_mut().poll(cx) {
-                    return res;
-                }
-                thread::yield_now();
-            }
+            exe.tick();
+            assert_eq!(joiner.join().unwrap().unwrap(), 42);
         });
-
-        while exe.tick() {
-            thread::yield_now();
-        }
-
-        let _ = thread1.join().unwrap();
-    });
+    }
 }
