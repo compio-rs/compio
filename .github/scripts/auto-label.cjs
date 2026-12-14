@@ -159,9 +159,31 @@ async function listRepoLabels(github, context) {
 }
 
 async function run({ github, context, core }) {
-  const isPullRequest = context.eventName === "pull_request_target";
-  const item = isPullRequest ? context.payload.pull_request : context.payload.issue;
+  if (context.eventName === "issues") {
+    return labelItem(github, context, core, context.payload.issue);
+  }
 
+  // For forks, workflow_run.pull_requests is empty. Resolve the live PR
+  // from GitHub rather than trusting an artifact from the PR workflow.
+  const { head_repository, head_branch, head_sha } = context.payload.workflow_run;
+  if (!head_repository || !head_branch) {
+    core.info("PR source no longer available; skipping.");
+    return;
+  }
+
+  const pulls = await github.paginate(github.rest.pulls.list, {
+    ...context.repo,
+    state: "open",
+    head: `${head_repository.owner.login}:${head_branch}`,
+  });
+  for (const pull of pulls) {
+    if (pull.head.repo?.id === head_repository.id && pull.head.sha === head_sha) {
+      await labelItem(github, context, core, pull);
+    }
+  }
+}
+
+async function labelItem(github, context, core, item) {
   if (!item?.title?.trim()) {
     core.info("No title found; skipping.");
     return;
@@ -175,7 +197,9 @@ async function run({ github, context, core }) {
     ),
   );
 
-  const desiredLabels = collectLabels(item.title, { isIssue: !isPullRequest })
+  const desiredLabels = collectLabels(item.title, {
+    isIssue: context.eventName === "issues",
+  })
     .filter((label) => availableLabels.has(label))
     .filter((label) => !existingLabels.has(label));
 
