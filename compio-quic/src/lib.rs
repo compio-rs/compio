@@ -1,6 +1,6 @@
-//! QUIC implementation based on [`quinn-proto`].
+//! QUIC implementation based on [`noq-proto`].
 //!
-//! [`quinn-proto`]: https://docs.rs/quinn-proto
+//! [`noq-proto`]: https://docs.rs/noq-proto
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![allow(unused_features)]
@@ -13,17 +13,18 @@
     html_favicon_url = "https://github.com/compio-rs/compio-logo/raw/refs/heads/master/generated/colored-bold.svg"
 )]
 
-pub use quinn_proto::{
-    AckFrequencyConfig, ApplicationClose, Chunk, ClientConfig, ClosedStream, ConfigError,
-    ConnectError, ConnectionClose, ConnectionId, ConnectionIdGenerator, ConnectionStats, Dir,
-    EcnCodepoint, EndpointConfig, FrameStats, FrameType, IdleTimeout, MtuDiscoveryConfig,
-    NoneTokenLog, NoneTokenStore, PathStats, ServerConfig, Side, StdSystemTime, StreamId,
-    TimeSource, TokenLog, TokenMemoryCache, TokenReuseError, TokenStore, Transmit, TransportConfig,
-    TransportErrorCode, UdpStats, ValidationTokenConfig, VarInt, VarIntBoundsExceeded, Written,
-    congestion, crypto,
+pub use noq_proto::{
+    AckFrequencyConfig, ApplicationClose, Chunk, ClientConfig, ClosePathError, ClosedPath,
+    ClosedStream, ConfigError, ConnectError, ConnectionClose, ConnectionId, ConnectionIdGenerator,
+    ConnectionStats, Dir, EcnCodepoint, EndpointConfig, FourTuple, FrameStats, FrameType,
+    IdleTimeout, MtuDiscoveryConfig, MultipathNotNegotiated, NetworkChangeHint, NoneTokenLog,
+    NoneTokenStore, PathAbandonReason, PathError, PathEvent, PathId, PathStats, PathStatus,
+    ServerConfig, SetPathStatusError, Side, StdSystemTime, StreamId, TimeSource, TokenLog,
+    TokenMemoryCache, TokenReuseError, TokenStore, Transmit, TransportConfig, TransportErrorCode,
+    UdpStats, ValidationTokenConfig, VarInt, VarIntBoundsExceeded, congestion, crypto,
 };
 #[cfg(feature = "qlog")]
-pub use quinn_proto::{QlogConfig, QlogStream};
+pub use noq_proto::{QlogConfig, QlogFactory, QlogFileFactory};
 
 #[cfg(rustls)]
 mod builder;

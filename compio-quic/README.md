@@ -16,12 +16,11 @@
 
 QUIC protocol implementation for compio.
 
-This crate provides QUIC ([RFC9000](https://datatracker.ietf.org/doc/html/rfc9000)) support for compio, built on top of quinn-proto. QUIC is a modern transport protocol that provides features like multiplexing, built-in encryption, and improved connection migration, making it ideal for applications like HTTP/3 ([RFC9114](https://datatracker.ietf.org/doc/html/rfc9114)).
+This crate provides QUIC ([RFC9000](https://datatracker.ietf.org/doc/html/rfc9000)) support for compio, built on top of `noq-proto`. QUIC is a modern transport protocol that provides features like multiplexing, built-in encryption, and improved connection migration, making it ideal for applications like HTTP/3 ([RFC9114](https://datatracker.ietf.org/doc/html/rfc9114)).
 
 ## Features
 
 - QUIC client and server support
-- Built on quinn-proto for robust QUIC implementation
 - Optional HTTP/3 support via the `h3` feature
 - Multiple certificate verification options:
   - `platform-verifier`: Use platform-specific certificate verification

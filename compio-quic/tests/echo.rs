@@ -26,7 +26,7 @@ async fn echo((mut send, mut recv): (SendStream, RecvStream)) {
         // These are 32 buffers, for reading approximately 32kB at once
         let mut bufs: [Bytes; 32] = array::from_fn(|_| Bytes::new());
 
-        match recv.read_chunks(&mut bufs).await.unwrap() {
+        match recv.read_many_chunks(&mut bufs).await.unwrap() {
             Some(n) => {
                 send.write_all_chunks(&mut bufs[..n]).await.unwrap();
             }
