@@ -84,9 +84,9 @@ pub(crate) type Panic = Box<dyn Any + Send + 'static>;
 #[derive(Debug)]
 pub struct Executor {
     ptr: NonNull<Shared>,
-    max_interval: u32,
-    interval: Cell<u32>,
-    tick_budget: Option<Duration>,
+    max_polls_per_tick: u32,
+    poll_limit: Cell<u32>,
+    target_tick_duration: Option<Duration>,
 }
 
 /// Configuration for [`Executor`].
@@ -97,8 +97,15 @@ pub struct ExecutorConfig {
     /// This is dynamically resized to avoid blocking.
     pub local_queue_size: usize,
 
-    /// The maximum number of task polls in each tick.
-    pub max_interval: u32,
+    /// Maximum number of task polls per [`Executor::tick`]. Defaults to 61.
+    pub max_polls_per_tick: u32,
+
+    /// Target time spent polling tasks per [`Executor::tick`].
+    ///
+    /// `None` keeps the poll limit fixed. Otherwise the executor adjusts it
+    /// up to [`max_polls_per_tick`](Self::max_polls_per_tick). The target is
+    /// not a deadline: a running task cannot be preempted.
+    pub target_tick_duration: Option<Duration>,
 
     /// A waker to be woken when a task is scheduled.
     ///
@@ -111,7 +118,8 @@ impl Default for ExecutorConfig {
     fn default() -> Self {
         Self {
             local_queue_size: 64,
-            max_interval: 61,
+            max_polls_per_tick: 61,
+            target_tick_duration: None,
             waker: None,
         }
     }
@@ -163,27 +171,27 @@ impl Executor {
             queue: SendWrapper::new(TaskQueue::new(config.local_queue_size)),
         }));
 
-        Self {
+        let mut executor = Self {
             ptr: unsafe { NonNull::new_unchecked(ptr) },
-            max_interval: config.max_interval,
-            interval: Cell::new(config.max_interval),
-            tick_budget: None,
-        }
+            max_polls_per_tick: config.max_polls_per_tick,
+            poll_limit: Cell::default(),
+            target_tick_duration: None,
+        };
+        executor.set_target_tick_duration(config.target_tick_duration);
+        executor
     }
 
-    /// Target a duration for polling ready tasks in each [`tick`](Self::tick).
+    /// Change the [target tick duration](ExecutorConfig::target_tick_duration).
     ///
-    /// Start with one poll and adjust subsequent ticks up to
-    /// [`max_interval`](ExecutorConfig::max_interval). A tick can exceed the
-    /// target because tasks are not preempted. A zero budget keeps the limit at
-    /// one poll. `None` restores the fixed limit.
-    pub fn set_tick_budget(&mut self, target: Option<Duration>) {
-        self.interval.set(if target.is_some() {
-            self.max_interval.min(1)
+    /// `Some` restarts adaptation at one poll. A zero duration keeps the
+    /// limit at one poll. `None` restores the configured maximum.
+    pub fn set_target_tick_duration(&mut self, target: Option<Duration>) {
+        self.poll_limit.set(if target.is_some() {
+            self.max_polls_per_tick.min(1)
         } else {
-            self.max_interval
+            self.max_polls_per_tick
         });
-        self.tick_budget = target.filter(|t| self.max_interval > 1 && !t.is_zero());
+        self.target_tick_duration = target.filter(|t| self.max_polls_per_tick > 1 && !t.is_zero());
     }
 
     /// Spawn a future onto the executor.
@@ -211,18 +219,17 @@ impl Executor {
     }
 
     /// Append cross-thread wakes to the ready queue and poll tasks in FIFO
-    /// order up to [`max_interval`] times. A [tick budget](Self::set_tick_budget)
-    /// can end the tick earlier.
+    /// order up to [`max_polls_per_tick`](ExecutorConfig::max_polls_per_tick)
+    /// times. A [target duration](ExecutorConfig::target_tick_duration) can
+    /// end the tick earlier.
     ///
     /// Return whether the ready queue is still nonempty after the tick.
-    ///
-    /// [`max_interval`]: ExecutorConfig::max_interval
     pub fn tick(&self) -> bool {
         let queue = self.queue();
         self.shared().drain_sync(queue);
 
-        let limit = self.interval.get();
-        if let Some(target) = self.tick_budget {
+        let limit = self.poll_limit.get();
+        if let Some(target) = self.target_tick_duration {
             if !queue.has_hot() {
                 return false;
             }
@@ -235,8 +242,8 @@ impl Executor {
     }
 
     fn run_adaptive(&self, queue: &TaskQueue, limit: u32, target: Duration) {
-        // A sudden increase in poll cost should not consume the entire
-        // previous interval. Amortize each clock read over a short batch.
+        // Recheck the clock in small batches so a sudden increase in poll
+        // cost can end the tick before we reach the previous poll limit.
         const BATCH: u32 = 8;
 
         let start = Instant::now();
@@ -254,11 +261,11 @@ impl Executor {
         if elapsed > target && limit > 1 {
             // Estimate how many polls fit, even if the queue emptied early.
             let next = target.as_nanos() * u128::from(polls) / elapsed.as_nanos();
-            self.interval.set((next as u32).max(1));
-        } else if polls == limit && limit < self.max_interval && elapsed < target / 2 {
+            self.poll_limit.set((next as u32).max(1));
+        } else if polls == limit && limit < self.max_polls_per_tick && elapsed < target / 2 {
             // Grow only when another batch of this size would also fit.
-            self.interval
-                .set(limit.saturating_mul(2).min(self.max_interval));
+            self.poll_limit
+                .set(limit.saturating_mul(2).min(self.max_polls_per_tick));
         }
     }
 

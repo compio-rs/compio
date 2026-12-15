@@ -510,9 +510,7 @@ impl criterion::async_executor::AsyncExecutor for &Runtime {
 pub struct RuntimeBuilder {
     proactor_builder: ProactorBuilder,
     thread_affinity: HashSet<usize>,
-    local_queue_size: usize,
-    event_interval: u32,
-    tick_budget: Option<Duration>,
+    executor_config: ExecutorConfig,
     #[cfg(feature = "time")]
     clock: Option<time::ClockHandle>,
 }
@@ -528,10 +526,8 @@ impl RuntimeBuilder {
     pub fn new() -> Self {
         Self {
             proactor_builder: ProactorBuilder::new(),
-            event_interval: 61,
-            tick_budget: None,
-            local_queue_size: 64,
             thread_affinity: HashSet::new(),
+            executor_config: ExecutorConfig::default(),
             #[cfg(feature = "time")]
             clock: None,
         }
@@ -551,26 +547,24 @@ impl RuntimeBuilder {
 
     /// Sets the maximum number of task polls between checks for I/O and timers.
     ///
-    /// The limit is fixed at 61 by default. With
-    /// [`adaptive_event_interval`](Self::adaptive_event_interval), this is the
-    /// upper bound regardless of the order in which the options are set.
-    pub fn event_interval(&mut self, val: usize) -> &mut Self {
-        self.event_interval = val as _;
+    /// Defaults to 61. This limit also applies when a
+    /// [`target_tick_duration`](Self::target_tick_duration) is set.
+    pub fn max_polls_per_tick(&mut self, max: u32) -> &mut Self {
+        self.executor_config.max_polls_per_tick = max;
         self
     }
 
-    /// Adjust the number of task polls between checks for I/O and timers to
-    /// target a batch duration.
+    /// Sets a target for the time spent polling tasks per scheduler tick.
     ///
-    /// The first batch polls one task. Subsequent batches grow when polls are
-    /// cheap and shrink when they are expensive, up to the configured
-    /// [`event_interval`](Self::event_interval). The scheduler measures each
-    /// batch with the system monotonic clock, independently of the timer clock.
+    /// By default the poll limit is fixed. Setting a target starts the first
+    /// tick at one poll. The scheduler then adjusts the limit up to
+    /// [`max_polls_per_tick`](Self::max_polls_per_tick) using the system
+    /// monotonic clock, independently of the runtime's timer clock.
     ///
     /// This is not a deadline. A slow task or a sudden change in workload can
-    /// make a batch exceed `target`. A zero target limits batches to one poll.
-    pub fn adaptive_event_interval(&mut self, target: Duration) -> &mut Self {
-        self.tick_budget = Some(target);
+    /// make a tick exceed `target`. A zero target limits ticks to one poll.
+    pub fn target_tick_duration(&mut self, target: Duration) -> &mut Self {
+        self.executor_config.target_tick_duration = Some(target);
         self
     }
 
@@ -579,7 +573,7 @@ impl RuntimeBuilder {
     ///
     /// This is dynamically resized to avoid blocking.
     pub fn local_queue_size(&mut self, val: usize) -> &mut Self {
-        self.local_queue_size = val;
+        self.executor_config.local_queue_size = val;
         self
     }
 
@@ -595,9 +589,7 @@ impl RuntimeBuilder {
         let RuntimeBuilder {
             proactor_builder,
             thread_affinity,
-            local_queue_size,
-            event_interval,
-            tick_budget,
+            executor_config,
             #[cfg(feature = "time")]
             clock,
         } = self;
@@ -606,12 +598,10 @@ impl RuntimeBuilder {
             bind_to_cpu_set(thread_affinity);
         }
         let driver = proactor_builder.build()?;
-        let mut executor = Executor::with_config(ExecutorConfig {
-            max_interval: *event_interval,
-            local_queue_size: *local_queue_size,
+        let executor = Executor::with_config(ExecutorConfig {
             waker: Some(driver.waker()),
+            ..*executor_config
         });
-        executor.set_tick_budget(*tick_budget);
         Ok(Runtime {
             scheduler: Rc::new(Scheduler {
                 executor,

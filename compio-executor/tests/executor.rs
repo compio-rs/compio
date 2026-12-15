@@ -100,7 +100,7 @@ fn test_executor_runs_to_completion() {
 #[test]
 fn test_final_self_wake_preserves_ready_order() {
     let exe = std::rc::Rc::new(Executor::with_config(ExecutorConfig {
-        max_interval: 1,
+        max_polls_per_tick: 1,
         ..Default::default()
     }));
     let order = std::rc::Rc::new(RefCell::new(Vec::new()));

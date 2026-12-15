@@ -32,7 +32,7 @@ use syn::parse_macro_input;
 ///   checked from here; see the [`console`] module for the other two.
 ///
 /// ```ignore
-/// #[compio::main(event_interval = 8, with_proactor(capacity = 1024))]
+/// #[compio::main(max_polls_per_tick = 8, with_proactor(capacity = 1024))]
 /// async fn main() {
 ///     // ...
 /// }
