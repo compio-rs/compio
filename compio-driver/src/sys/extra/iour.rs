@@ -6,6 +6,9 @@ use slotmap::DefaultKey;
 pub(in crate::sys) struct Extra {
     sqe_flags: Flags,
     cqe_flags: u32,
+    /// `IORING_NOTIF_USAGE_ZC_COPIED` was set in the `res` of this
+    /// notification.
+    zc_copied: bool,
     /// The second half of a 32-byte CQE.
     #[cfg(feature = "io-uring-cqe32")]
     big_cqe: [u64; 2],
@@ -22,6 +25,7 @@ impl Extra {
         Self {
             sqe_flags: Flags::empty(),
             cqe_flags: 0,
+            zc_copied: false,
             #[cfg(feature = "io-uring-cqe32")]
             big_cqe: [0; 2],
             personality: None,
@@ -62,6 +66,20 @@ impl Extra {
         self.sqe_flags
     }
 
+    pub fn set_cqe(
+        &mut self,
+        flags: u32,
+        zc_copied: bool,
+        #[cfg(feature = "io-uring-cqe32")] big_cqe: [u64; 2],
+    ) {
+        self.cqe_flags = flags;
+        self.zc_copied = zc_copied;
+        #[cfg(feature = "io-uring-cqe32")]
+        {
+            self.big_cqe = big_cqe;
+        }
+    }
+
     pub fn buffer_id(&self) -> Option<u16> {
         io_uring::cqueue::buffer_select(self.cqe_flags)
     }
@@ -72,6 +90,10 @@ impl Extra {
 
     pub fn is_notification(&self) -> bool {
         io_uring::cqueue::notif(self.cqe_flags)
+    }
+
+    pub fn zc_copied(&self) -> bool {
+        self.zc_copied
     }
 
     #[cfg(feature = "io-uring-cqe32")]
@@ -111,18 +133,5 @@ impl crate::sys::Extra {
     pub(in crate::sys) fn as_iour_mut(&mut self) -> &mut Extra {
         self.try_as_iour_mut()
             .expect("Current driver is not `io_uring`")
-    }
-
-    pub(crate) fn set_flags(&mut self, flag: u32) {
-        if let Some(extra) = self.try_as_iour_mut() {
-            extra.cqe_flags = flag;
-        }
-    }
-
-    #[cfg(feature = "io-uring-cqe32")]
-    pub(crate) fn set_big_cqe(&mut self, big_cqe: [u64; 2]) {
-        if let Some(extra) = self.try_as_iour_mut() {
-            extra.big_cqe = big_cqe;
-        }
     }
 }
