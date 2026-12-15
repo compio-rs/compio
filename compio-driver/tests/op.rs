@@ -396,6 +396,39 @@ fn recv_multi() {
     push_and_wait(&mut driver, op).unwrap();
 }
 
+#[cfg(polling)]
+#[test]
+fn polling_multishot_datagrams() {
+    use std::net::UdpSocket;
+
+    use compio_driver::{
+        DriverType,
+        op::{RecvFromMulti, RecvMsgMulti},
+    };
+
+    let mut driver = Proactor::builder()
+        .driver_type(DriverType::Poll)
+        .build()
+        .unwrap();
+    let pool = driver.buffer_pool().unwrap();
+    let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    tx.connect(rx.local_addr().unwrap()).unwrap();
+    rx.set_nonblocking(true).unwrap();
+    let rx = SharedFd::new(AsyncSocket(rx));
+    driver.attach(rx.as_raw_fd()).unwrap();
+
+    tx.send(b"first").unwrap();
+    let op = RecvFromMulti::new(rx.clone(), &pool, RecvFlags::empty()).unwrap();
+    let (_, op) = push_and_wait(&mut driver, op).unwrap();
+    assert_eq!(op.take_buffer().unwrap().data(), b"first");
+
+    tx.send(b"second").unwrap();
+    let op = RecvMsgMulti::new(rx, &pool, 64, RecvFlags::empty()).unwrap();
+    let (_, op) = push_and_wait(&mut driver, op).unwrap();
+    assert_eq!(op.take_buffer().unwrap().data(), b"second");
+}
+
 #[cfg(unix)]
 #[test]
 fn accept_multi() {
