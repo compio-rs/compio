@@ -16,7 +16,7 @@ use futures_util::{Stream, StreamExt, stream::FusedStream};
 
 use crate::{
     CancelToken, ContextExt,
-    future::{poll_multishot, poll_task_with_extra, submit_raw},
+    future::{poll_task_with_extra, submit_raw},
 };
 
 pin_project_lite::pin_project! {
@@ -107,18 +107,15 @@ impl<T: OpCode + 'static> Stream for SubmitMulti<T> {
                     }
                 }
 
-                State::Submitted { key, .. } => {
-                    if let Some(res) =
-                        poll_multishot(&mut this.driver.borrow_mut(), cx.get_waker(), &key)
-                    {
+                State::Submitted { key } => {
+                    let mut driver = this.driver.borrow_mut();
+                    if let Some(res) = driver.pop_multishot(&key) {
                         *this.state = Some(State::submitted(key));
 
                         return Poll::Ready(Some(res));
-                    };
+                    }
 
-                    let entry =
-                        poll_task_with_extra(&mut this.driver.borrow_mut(), cx.get_waker(), key);
-                    match entry {
+                    match poll_task_with_extra(&mut driver, cx.get_waker(), key) {
                         PushEntry::Pending(key) => {
                             *this.state = Some(State::submitted(key));
 
