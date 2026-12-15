@@ -32,8 +32,6 @@ pub mod fd;
 #[cfg(feature = "time")]
 pub mod time;
 
-#[cfg(feature = "time")]
-use std::sync::Arc;
 use std::{
     cell::RefCell,
     collections::HashSet,
@@ -42,6 +40,7 @@ use std::{
     io,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     rc::Rc,
+    sync::Arc,
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -49,8 +48,8 @@ use std::{
 use compio_buf::{BufResult, IntoInner};
 use compio_driver::{AsRawFd, DriverType, OpCode, Proactor, ProactorBuilder, RawFd, op::Asyncify};
 pub use compio_driver::{BufferPool, ErrorExt};
+pub use compio_executor::{Clock, JoinError, JoinHandle, ResumeUnwind, SpawnMeta, Timer, console};
 use compio_executor::{Executor, ExecutorConfig};
-pub use compio_executor::{JoinError, JoinHandle, ResumeUnwind, SpawnMeta, console};
 use compio_log::{debug, instrument};
 
 use crate::affinity::bind_to_cpu_set;
@@ -510,10 +509,7 @@ impl criterion::async_executor::AsyncExecutor for &Runtime {
 pub struct RuntimeBuilder {
     proactor_builder: ProactorBuilder,
     thread_affinity: HashSet<usize>,
-    local_queue_size: usize,
-    event_interval: u32,
-    #[cfg(feature = "time")]
-    clock: Option<time::ClockHandle>,
+    executor_config: ExecutorConfig,
 }
 
 impl Default for RuntimeBuilder {
@@ -527,11 +523,8 @@ impl RuntimeBuilder {
     pub fn new() -> Self {
         Self {
             proactor_builder: ProactorBuilder::new(),
-            event_interval: 61,
-            local_queue_size: 64,
             thread_affinity: HashSet::new(),
-            #[cfg(feature = "time")]
-            clock: None,
+            executor_config: ExecutorConfig::default(),
         }
     }
 
@@ -547,12 +540,25 @@ impl RuntimeBuilder {
         self
     }
 
-    /// Sets the number of scheduler ticks after which the scheduler will poll
-    /// for external events (timers, I/O, and so on).
+    /// Sets the maximum number of task polls between checks for I/O and timers.
     ///
-    /// A scheduler “tick” roughly corresponds to one poll invocation on a task.
-    pub fn event_interval(&mut self, val: usize) -> &mut Self {
-        self.event_interval = val as _;
+    /// Defaults to 61. This limit also applies when a
+    /// [`tick_interval`](Self::tick_interval) is set.
+    pub fn max_polls_per_tick(&mut self, max: u32) -> &mut Self {
+        self.executor_config.max_polls_per_tick = max;
+        self
+    }
+
+    /// Sets a target for the time spent polling tasks per scheduler tick.
+    ///
+    /// By default the poll limit is fixed. Setting a target starts the first
+    /// tick at one poll. The scheduler then adjusts the limit up to
+    /// [`max_polls_per_tick`](Self::max_polls_per_tick) using the runtime's
+    /// [clock](Self::clock).
+    ///
+    /// A zero target limits ticks to one poll.
+    pub fn tick_interval(&mut self, target: Duration) -> &mut Self {
+        self.executor_config.tick_interval = Some(target);
         self
     }
 
@@ -561,14 +567,17 @@ impl RuntimeBuilder {
     ///
     /// This is dynamically resized to avoid blocking.
     pub fn local_queue_size(&mut self, val: usize) -> &mut Self {
-        self.local_queue_size = val;
+        self.executor_config.local_queue_size = val;
         self
     }
 
-    /// Sets a custom [`Clock`](time::Clock) for the runtime's timers.
-    #[cfg(feature = "time")]
-    pub fn clock(&mut self, clock: Arc<dyn time::Clock>) -> &mut Self {
-        self.clock = Some(time::ClockHandle(clock));
+    /// Sets the [`Clock`] for adaptive scheduling and, with the `time` feature,
+    /// timers. Defaults to [`Timer::System`].
+    ///
+    /// If the clock is paused, ticks consume no measured time and the poll
+    /// limit can grow to [`max_polls_per_tick`](Self::max_polls_per_tick).
+    pub fn clock(&mut self, clock: Arc<dyn Clock>) -> &mut Self {
+        self.executor_config.timer = Timer::Custom(clock);
         self
     }
 
@@ -577,10 +586,7 @@ impl RuntimeBuilder {
         let RuntimeBuilder {
             proactor_builder,
             thread_affinity,
-            local_queue_size,
-            event_interval,
-            #[cfg(feature = "time")]
-            clock,
+            executor_config,
         } = self;
 
         if !thread_affinity.is_empty() {
@@ -588,9 +594,9 @@ impl RuntimeBuilder {
         }
         let driver = proactor_builder.build()?;
         let executor = Executor::with_config(ExecutorConfig {
-            max_interval: *event_interval,
-            local_queue_size: *local_queue_size,
             waker: Some(driver.waker()),
+            timer: executor_config.timer.clone(),
+            ..*executor_config
         });
         Ok(Runtime {
             scheduler: Rc::new(Scheduler {
@@ -599,7 +605,9 @@ impl RuntimeBuilder {
             }),
             driver: Rc::new(RefCell::new(driver)),
             #[cfg(feature = "time")]
-            timer_runtime: Rc::new(RefCell::new(TimerRuntime::new(clock.clone()))),
+            timer_runtime: Rc::new(RefCell::new(TimerRuntime::new(
+                executor_config.timer.clone(),
+            ))),
         })
     }
 }

@@ -5,7 +5,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use compio_executor::{Executor, ExecutorConfig, JoinError, JoinHandle};
+use compio_executor::{Executor, ExecutorConfig, JoinError, JoinHandle, Timer};
 
 std::thread_local! {
     static EXE: Executor = Executor::new();
@@ -100,7 +100,7 @@ fn test_executor_runs_to_completion() {
 #[test]
 fn test_final_self_wake_preserves_ready_order() {
     let exe = std::rc::Rc::new(Executor::with_config(ExecutorConfig {
-        max_interval: 1,
+        max_polls_per_tick: 1,
         ..Default::default()
     }));
     let order = std::rc::Rc::new(RefCell::new(Vec::new()));
@@ -126,6 +126,44 @@ fn test_final_self_wake_preserves_ready_order() {
     assert!(!exe.tick());
     assert_eq!(*order.borrow(), [1, 2, 3]);
     assert_eq!(exe.num_alive_tasks(), 0);
+}
+
+#[test]
+fn test_clock_is_only_used_for_adaptive_ticks() {
+    use std::{
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    struct StepClock(Mutex<Instant>);
+
+    impl compio_executor::Clock for StepClock {
+        fn now(&self) -> Instant {
+            let mut now = self.0.lock().unwrap();
+            *now += Duration::from_secs(60);
+            *now
+        }
+    }
+
+    let start = Instant::now();
+    let clock = Arc::new(StepClock(Mutex::new(start)));
+    let mut exe = Executor::with_config(ExecutorConfig {
+        max_polls_per_tick: 3,
+        timer: Timer::Custom(clock.clone()),
+        ..Default::default()
+    });
+    for _ in 0..6 {
+        exe.spawn(async {}).detach();
+    }
+
+    assert!(exe.tick());
+    assert_eq!(exe.num_alive_tasks(), 3);
+    assert_eq!(*clock.0.lock().unwrap(), start);
+
+    exe.set_tick_interval(Some(Duration::from_secs(1)));
+    assert!(exe.tick());
+    assert!(exe.tick());
+    assert!(!exe.tick());
 }
 
 #[test]

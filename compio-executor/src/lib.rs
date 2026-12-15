@@ -11,7 +11,15 @@
     html_favicon_url = "https://github.com/compio-rs/compio-logo/raw/refs/heads/master/generated/colored-bold.svg"
 )]
 
-use std::{any::Any, fmt::Debug, ptr::NonNull, task::Waker};
+use std::{
+    any::Any,
+    cell::Cell,
+    fmt::{self, Debug},
+    ptr::NonNull,
+    sync::Arc,
+    task::Waker,
+    time::{Duration, Instant},
+};
 
 use crate::queue::{TaskId, TaskQueue};
 
@@ -66,6 +74,39 @@ cfg_select! {
 pub(crate) type PanicResult<T> = Result<T, Panic>;
 pub(crate) type Panic = Box<dyn Any + Send + 'static>;
 
+/// A source of monotonic time for adaptive scheduling and runtime timers.
+pub trait Clock: Send + Sync + 'static {
+    /// Returns the current instant. Successive readings must not go backwards.
+    fn now(&self) -> Instant;
+}
+
+impl Debug for dyn Clock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Clock").finish_non_exhaustive()
+    }
+}
+
+/// The time source for adaptive scheduling and runtime timers.
+#[derive(Debug, Clone, Default)]
+pub enum Timer {
+    /// Use the system monotonic clock.
+    #[default]
+    System,
+
+    /// Read from a shared, user-provided clock.
+    Custom(Arc<dyn Clock>),
+}
+
+impl Clock for Timer {
+    #[inline]
+    fn now(&self) -> Instant {
+        match self {
+            Self::System => Instant::now(),
+            Self::Custom(clock) => clock.now(),
+        }
+    }
+}
+
 /// A single-threaded executor with support for cross-thread wakes.
 ///
 /// Same-thread wakes ([`Waker::wake`]) enqueue tasks directly. Cross-thread
@@ -77,7 +118,10 @@ pub(crate) type Panic = Box<dyn Any + Send + 'static>;
 #[derive(Debug)]
 pub struct Executor {
     ptr: NonNull<Shared>,
-    config: ExecutorConfig,
+    max_polls_per_tick: u32,
+    poll_limit: Cell<u32>,
+    tick_interval: Option<Duration>,
+    timer: Timer,
 }
 
 /// Configuration for [`Executor`].
@@ -88,8 +132,21 @@ pub struct ExecutorConfig {
     /// This is dynamically resized to avoid blocking.
     pub local_queue_size: usize,
 
-    /// The maximum number of hot tasks to run in each tick.
-    pub max_interval: u32,
+    /// Maximum number of task polls per [`Executor::tick`]. Defaults to 61.
+    pub max_polls_per_tick: u32,
+
+    /// Target time spent polling tasks per [`Executor::tick`].
+    ///
+    /// `None` keeps the poll limit fixed. Otherwise the executor adjusts it
+    /// up to [`max_polls_per_tick`](Self::max_polls_per_tick). The target is
+    /// not a deadline: a running task cannot be preempted.
+    pub tick_interval: Option<Duration>,
+
+    /// Time source for adaptive ticks. Defaults to [`Timer::System`].
+    ///
+    /// While a virtual clock is paused, full ticks are treated as cheap and
+    /// the poll limit can grow to [`max_polls_per_tick`](Self::max_polls_per_tick).
+    pub timer: Timer,
 
     /// A waker to be woken when a task is scheduled.
     ///
@@ -102,7 +159,9 @@ impl Default for ExecutorConfig {
     fn default() -> Self {
         Self {
             local_queue_size: 64,
-            max_interval: 61,
+            max_polls_per_tick: 61,
+            tick_interval: None,
+            timer: Timer::System,
             waker: None,
         }
     }
@@ -146,18 +205,36 @@ impl Executor {
     }
 
     /// Create a new executor with config.
-    pub fn with_config(mut config: ExecutorConfig) -> Self {
+    pub fn with_config(config: ExecutorConfig) -> Self {
         let ptr = Box::into_raw(Box::new(Shared {
-            waker: config.waker.take(),
+            waker: config.waker,
             sync: SegQueue::new(),
             pending: AtomicUsize::new(0),
             queue: SendWrapper::new(TaskQueue::new(config.local_queue_size)),
         }));
 
-        Self {
-            config,
+        let mut executor = Self {
             ptr: unsafe { NonNull::new_unchecked(ptr) },
-        }
+            max_polls_per_tick: config.max_polls_per_tick,
+            poll_limit: Cell::default(),
+            tick_interval: None,
+            timer: config.timer,
+        };
+        executor.set_tick_interval(config.tick_interval);
+        executor
+    }
+
+    /// Change the [tick interval](ExecutorConfig::tick_interval).
+    ///
+    /// `Some` restarts adaptation at one poll. A zero duration keeps the
+    /// limit at one poll. `None` restores the configured maximum.
+    pub fn set_tick_interval(&mut self, target: Option<Duration>) {
+        self.poll_limit.set(if target.is_some() {
+            self.max_polls_per_tick.min(1)
+        } else {
+            self.max_polls_per_tick
+        });
+        self.tick_interval = target.filter(|t| self.max_polls_per_tick > 1 && !t.is_zero());
     }
 
     /// Spawn a future onto the executor.
@@ -184,20 +261,61 @@ impl Executor {
         JoinHandle::new(task)
     }
 
-    /// Append cross-thread wakes to the ready queue and run at most
-    /// [`max_interval`] tasks in FIFO order.
+    /// Append cross-thread wakes to the ready queue and poll tasks in FIFO
+    /// order up to [`max_polls_per_tick`](ExecutorConfig::max_polls_per_tick)
+    /// times. A configured [tick interval](ExecutorConfig::tick_interval) can
+    /// end the tick earlier.
     ///
     /// Return whether the ready queue is still nonempty after the tick.
-    ///
-    /// [`max_interval`]: ExecutorConfig::max_interval
     pub fn tick(&self) -> bool {
         let queue = self.queue();
-
         self.shared().drain_sync(queue);
 
-        for _ in 0..self.config.max_interval {
-            let Some((id, task)) = queue.pop_hot() else {
+        let limit = self.poll_limit.get();
+        if let Some(target) = self.tick_interval {
+            if !queue.has_hot() {
                 return false;
+            }
+            self.run_adaptive(queue, limit, target);
+        } else if Self::run(queue, limit) < limit {
+            return false;
+        }
+
+        queue.has_hot()
+    }
+
+    fn run_adaptive(&self, queue: &TaskQueue, limit: u32, target: Duration) {
+        // Recheck the clock in small batches so a sudden increase in poll
+        // cost can end the tick before we reach the previous poll limit.
+        const BATCH: u32 = 8;
+
+        let start = self.timer.now();
+        let mut polls = 0;
+        let elapsed = loop {
+            let batch = (limit - polls).min(BATCH);
+            let ran = Self::run(queue, batch);
+            polls += ran;
+            let elapsed = self.timer.now().saturating_duration_since(start);
+            if ran < batch || polls == limit || elapsed >= target {
+                break elapsed;
+            }
+        };
+
+        if elapsed > target && limit > 1 {
+            // Estimate how many polls fit, even if the queue emptied early.
+            let next = target.as_nanos() * u128::from(polls) / elapsed.as_nanos();
+            self.poll_limit.set((next as u32).max(1));
+        } else if polls == limit && limit < self.max_polls_per_tick && elapsed < target / 2 {
+            // Grow only when another batch of this size would also fit.
+            self.poll_limit
+                .set(limit.saturating_mul(2).min(self.max_polls_per_tick));
+        }
+    }
+
+    fn run(queue: &TaskQueue, limit: u32) -> u32 {
+        for polls in 0..limit {
+            let Some((id, task)) = queue.pop_hot() else {
+                return polls;
             };
 
             // SAFETY: Only the owning executor polls this task. Completed
@@ -214,7 +332,7 @@ impl Executor {
             }
         }
 
-        queue.has_hot()
+        limit
     }
 
     /// Check if there's still scheduled task that needs to be ran.

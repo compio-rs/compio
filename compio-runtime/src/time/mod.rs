@@ -2,6 +2,8 @@
 
 use std::{error::Error, fmt::Display, future::Future, time::Duration};
 
+pub use crate::{Clock, Timer};
+
 mod instant;
 pub use instant::Instant;
 
@@ -11,28 +13,9 @@ pub(crate) use runtime::TimerRuntime;
 mod future;
 pub use future::{Interval, Sleep, Timeout};
 
-/// A source of monotonic time for a [`Runtime`](crate::Runtime)'s timers.
-///
-/// Install one with [`RuntimeBuilder::clock`](crate::RuntimeBuilder::clock),
-/// for example to run timers on a virtual clock in tests. Without one the
-/// runtime uses [`Instant::now`].
-pub trait Clock: Send + Sync + 'static {
-    /// Returns the current monotonic instant.
-    fn now(&self) -> std::time::Instant;
-}
-
-#[derive(Clone)]
-pub(crate) struct ClockHandle(pub(crate) std::sync::Arc<dyn Clock>);
-
-impl std::fmt::Debug for ClockHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("ClockHandle").finish_non_exhaustive()
-    }
-}
-
 pub(crate) fn now() -> Instant {
     crate::Runtime::try_with_current(|rt| rt.timer_runtime.borrow().now())
-        .unwrap_or_else(|_| Instant::from_std(std::time::Instant::now()))
+        .unwrap_or_else(|_| Instant::from_std(Timer::System.now()))
 }
 
 /// Error returned by [`timeout`] or [`timeout_at`].
@@ -229,7 +212,7 @@ pub fn interval_at(start: impl Into<Instant>, period: Duration) -> Interval {
 
 #[test]
 fn timer_min_timeout() {
-    let mut runtime = TimerRuntime::new(None);
+    let mut runtime = TimerRuntime::new(Timer::System);
     assert_eq!(runtime.min_timeout(), None);
 
     let now = Instant::now();
