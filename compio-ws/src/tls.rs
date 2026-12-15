@@ -1,5 +1,7 @@
 //! TLS support for WebSocket connections (native-tls and rustls).
 
+#![allow(deprecated)] // FIXME: `builder()` is deprecated in `rustls`.
+
 use compio_driver::AsFd;
 use compio_net::{SocketWithState, TcpStream};
 use compio_runtime::fd::PollFd;
