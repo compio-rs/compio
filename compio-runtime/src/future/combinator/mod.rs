@@ -64,8 +64,9 @@ impl<'a> Ext<'a> {
 ///
 /// # Implementation
 ///
-/// Extra data are passed down to runtime when the combinators are polled using
-/// a custom [`Waker`], and those data are single-threaded. This means
+/// Cancellation and personality data are passed down when the combinators are
+/// polled using a custom [`Waker`], and those data are single-threaded. This
+/// means
 /// - when [`Waker`]s are sent to other threads, the data will be lost.
 /// - when using a "sub-executor" like `FuturesUnordered`, which also creates
 ///   its own waker, the data will be lost.
@@ -115,8 +116,9 @@ impl<F: Future + ?Sized> FutureExt for F {}
 ///
 /// # Implementation
 ///
-/// Extra data are passed down to runtime when the combinators are polled using
-/// a custom [`Waker`], and those data are single-threaded. This means
+/// Cancellation and personality data are passed down when the combinators are
+/// polled using a custom [`Waker`], and those data are single-threaded. This
+/// means
 /// - when [`Waker`]s are sent to other threads, the data will be lost.
 /// - when using a "sub-executor" like `FuturesUnordered`, which also creates
 ///   its own waker, the data will be lost.

@@ -18,12 +18,13 @@ enum Inner {
 impl BufControl {
     pub unsafe fn new(
         driver: &mut crate::Driver,
+        bgid: u16,
         bufs: &[Slot],
         bufs_len: u32,
         flags: u16,
     ) -> io::Result<Self> {
         let inner = if driver.as_iour().is_some() {
-            let ctrl = unsafe { iour::BufControl::new(driver, bufs, bufs_len, flags) }?;
+            let ctrl = unsafe { iour::BufControl::new(driver, bgid, bufs, bufs_len, flags) }?;
             Inner::IoUring(ctrl)
         } else {
             Inner::Fallback(fallback::BufControl::new(bufs))

@@ -66,6 +66,14 @@ macro_rules! mop {
             unsafe impl<$($ty: $trait),*> PollOpCode for $name<$($ty),*> {
                 type Control = <fallback::$name<$($ty),*> as PollOpCode>::Control;
 
+                fn buffer_pool(&self) -> Option<&BufferPool> {
+                    match &self.inner {
+                        [< $name Inner >]::Poll(op) => PollOpCode::buffer_pool(op),
+                        [< $name Inner >]::IoUring(op) => IourOpCode::buffer_pool(op),
+                    }
+                }
+
+
                 unsafe fn init(&mut self, ctrl: &mut Self::Control) {
                     unsafe { self.inner.poll().init(ctrl) }
                 }
@@ -87,6 +95,14 @@ macro_rules! mop {
 
             unsafe impl<$($ty: $trait),*> IourOpCode for $name<$($ty),*> {
                 type Control = <iour::$name<$($ty),*> as IourOpCode>::Control;
+
+                fn buffer_pool(&self) -> Option<&BufferPool> {
+                    match &self.inner {
+                        [< $name Inner >]::Poll(op) => PollOpCode::buffer_pool(op),
+                        [< $name Inner >]::IoUring(op) => IourOpCode::buffer_pool(op),
+                    }
+                }
+
 
                 unsafe fn init(&mut self, ctrl: &mut Self::Control) {
                     unsafe { self.inner.iour().init(ctrl) }

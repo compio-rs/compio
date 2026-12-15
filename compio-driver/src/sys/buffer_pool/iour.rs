@@ -23,14 +23,14 @@ pub(in crate::sys) struct BufControl {
     len: NonZeroU16,
     /// Total size of the mmap
     size: usize,
+    /// Buffer group id registered with io_uring
+    bgid: u16,
 }
 
 assert_not_impl!(BufControl, Send);
 assert_not_impl!(BufControl, Sync);
 
 impl BufControl {
-    const BUF_GROUP: u16 = 1;
-
     /// # Safety
     ///
     /// Caller must ensure the buffers will:
@@ -40,6 +40,7 @@ impl BufControl {
     ///   kernel and the corresponding buffer is taken from `BufferPool`.
     pub unsafe fn new(
         driver: &mut crate::Driver,
+        bgid: u16,
         bufs: &[Slot],
         bufs_len: u32,
         flags: u16,
@@ -57,16 +58,24 @@ impl BufControl {
             .expect("mmap failed")
             .cast::<BufRingEntry>();
 
-        let mut this = Self { ptr, len, size };
+        let mut this = Self {
+            ptr,
+            len,
+            size,
+            bgid,
+        };
 
-        unsafe {
+        if let Err(err) = unsafe {
             driver.inner().submitter().register_buf_ring_with_flags(
                 ptr.addr().get() as u64,
                 len.get(),
-                Self::BUF_GROUP,
+                bgid,
                 flags,
             )
-        }?;
+        } {
+            let _ = unsafe { munmap(ptr.cast().as_ptr(), size) };
+            return Err(err);
+        }
 
         for (id, buf) in bufs.iter().enumerate() {
             let ptr = buf.expect("Cannot initialize with null bufs");
@@ -88,7 +97,7 @@ impl BufControl {
 
     /// Get the buffer group id
     pub const fn buffer_group(&self) -> u16 {
-        Self::BUF_GROUP
+        self.bgid
     }
 
     /// Reset the buffer and make it available to the kernel
@@ -110,10 +119,7 @@ impl BufControl {
     pub unsafe fn release(&mut self, driver: &mut crate::Driver) -> io::Result<()> {
         let driver = driver.as_iour_mut().expect("Should be iour driver");
 
-        driver
-            .inner()
-            .submitter()
-            .unregister_buf_ring(Self::BUF_GROUP)?;
+        driver.inner().submitter().unregister_buf_ring(self.bgid)?;
         unsafe { munmap(self.ptr.cast().as_ptr(), self.size) }?;
 
         Ok(())

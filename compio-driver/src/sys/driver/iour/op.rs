@@ -27,6 +27,12 @@ pub unsafe trait OpCode {
     /// operation
     type Control: Default;
 
+    /// Pool whose ownership and retirement state must be checked before submission.
+    fn buffer_pool(&self) -> Option<&crate::BufferPool> {
+        None
+    }
+
+
     /// Initialize the control
     ///
     /// # Safety

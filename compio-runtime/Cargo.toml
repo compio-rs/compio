@@ -19,7 +19,7 @@ compio-executor = { workspace = true }
 compio-driver = { workspace = true }
 compio-buf = { workspace = true }
 compio-log = { workspace = true }
-compio-io = { workspace = true, optional = true }
+compio-io = { workspace = true, features = ["ancillary"] }
 
 criterion = { workspace = true, optional = true }
 compio-send-wrapper = { workspace = true }
@@ -63,7 +63,7 @@ synchrony = { workspace = true, features = ["async_flag"] }
 
 [features]
 time = []
-async-fd = ["dep:compio-io"]
+async-fd = []
 # `tokio::io` traits on `PollFd`
 tokio = ["dep:tokio"]
 # Instrumentation for `tokio-console`. See the `console` module.

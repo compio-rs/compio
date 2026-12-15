@@ -271,3 +271,37 @@ async fn test_uds_recv_multi() {
     assert_eq!(buffer.len(), 1);
     assert_eq!(&*buffer[0], b"test");
 }
+
+#[compio_macros::test(with_proactor(buffer_pool_buffer_len = 256))]
+async fn test_udp_recv_msg_multi_with_custom_buffer_pool() {
+    use compio_runtime::{BufferPoolConfig, BufferPoolExt as _, Runtime};
+
+    let rt = Runtime::current();
+    let pool = rt
+        .buffer_group()
+        .claim(BufferPoolConfig::new().size(8).buffer_len(4096))
+        .unwrap();
+
+    let listener = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let connected = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = connected.local_addr().unwrap();
+
+    let payload = vec![42u8; 1024];
+    let expected = payload.clone();
+    compio_runtime::spawn(async move {
+        listener.send_to(payload, addr).await.unwrap();
+    })
+    .detach();
+
+    let result = {
+        let mut stream = connected.recv_msg_multi(64).with_buffer_pool(&pool);
+        stream.next().await.unwrap().unwrap()
+    };
+    assert_eq!(result.data(), expected.as_slice());
+    assert_eq!(result.addr().and_then(|a| a.as_socket()), Some(server_addr));
+    assert!(!result.flags().contains(ReturnFlags::TRUNC));
+
+    drop(result);
+    rt.buffer_group().evict(&pool).unwrap();
+}

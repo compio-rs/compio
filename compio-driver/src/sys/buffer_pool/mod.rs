@@ -31,17 +31,18 @@ impl Debug for BufControl {
 impl BufControl {
     pub(crate) unsafe fn new(
         driver: &mut super::Driver,
+        bgid: u16,
         bufs: &[Slot],
         buf_len: u32,
         flags: u16,
     ) -> io::Result<BufControl> {
         #[cfg(io_uring)]
-        let inner = unsafe { imp::BufControl::new(driver, bufs, buf_len, flags)? };
+        let inner = unsafe { imp::BufControl::new(driver, bgid, bufs, buf_len, flags)? };
 
         #[cfg(not(io_uring))]
         let inner = fallback::BufControl::new(bufs);
 
-        _ = (driver, buf_len, flags);
+        _ = (driver, bgid, buf_len, flags);
 
         Ok(Self(inner))
     }

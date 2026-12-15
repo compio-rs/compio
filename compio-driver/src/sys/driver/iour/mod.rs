@@ -65,6 +65,7 @@ pub(crate) struct Driver {
     completed_rx: Receiver<Entry>,
     flags: DriverFlags,
     drop_timeout: Duration,
+    shut_down: bool,
     /// Keys leaked via `into_raw()` into io_uring user_data.
     in_flight: SlotMap<DefaultKey, usize>,
     _p: PhantomData<ErasedKey>,
@@ -82,6 +83,13 @@ enum CompletionMode {
 impl Driver {
     const CANCEL: u64 = u64::MAX;
     const NOTIFY: u64 = u64::MAX - 1;
+
+    pub(crate) fn shutdown(&mut self) {
+        if std::mem::replace(&mut self.shut_down, true) {
+            return;
+        }
+        CancelOnDrop::shutdown(self, self.drop_timeout);
+    }
 
     pub fn new(builder: &ProactorBuilder) -> io::Result<Self> {
         instrument!(compio_log::Level::TRACE, "new", ?builder);
@@ -147,6 +155,7 @@ impl Driver {
             pool: builder.create_or_get_thread_pool(),
             flags,
             drop_timeout: builder.drop_timeout,
+            shut_down: false,
             in_flight: SlotMap::new(),
             _p: PhantomData,
         })
@@ -638,8 +647,7 @@ impl CancelOnDrop for Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        let timeout = self.drop_timeout;
-        self.shutdown(timeout);
+        self.shutdown();
     }
 }
 

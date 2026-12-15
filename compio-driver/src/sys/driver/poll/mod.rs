@@ -132,6 +132,17 @@ pub(crate) struct Driver {
 }
 
 impl Driver {
+    pub(crate) fn shutdown(&mut self) {
+        for fd in self.registry.keys() {
+            unsafe {
+                let fd = BorrowedFd::borrow_raw(*fd);
+                self.poller().delete(fd).ok();
+            }
+        }
+        self.registry.clear();
+        while self.completed_rx.try_recv().is_ok() {}
+    }
+
     pub fn new(builder: &ProactorBuilder) -> io::Result<Self> {
         instrument!(compio_log::Level::TRACE, "new", ?builder);
         trace!("new poll driver");
@@ -531,12 +542,7 @@ impl AsRawFd for Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        for fd in self.registry.keys() {
-            unsafe {
-                let fd = BorrowedFd::borrow_raw(*fd);
-                self.poller().delete(fd).ok();
-            }
-        }
+        self.shutdown();
     }
 }
 

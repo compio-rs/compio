@@ -16,6 +16,9 @@ use socket2::{Protocol, SockAddr, Socket as Socket2, Type};
 
 use crate::{MSG_NOSIGNAL, Socket, SocketWithState, ToSocketAddrsAsync};
 
+mod pool;
+pub use pool::UdpSocketPoolExt;
+
 /// A UDP socket.
 ///
 /// UDP is "connectionless", unlike TCP. Meaning, regardless of what address

@@ -16,6 +16,12 @@ use crate::sys::{extra::StubExtra, prelude::*};
 pub trait OpCode {
     type Control: Default;
 
+    /// Pool whose ownership and retirement state must be checked before
+    /// submission.
+    fn buffer_pool(&self) -> Option<&crate::BufferPool> {
+        None
+    }
+
     unsafe fn init(&mut self, _: &mut Self::Control) {}
 
     unsafe fn set_result(
@@ -39,6 +45,8 @@ impl<T: OpCode> Carry for Carrier<T> {
 pub(crate) struct Driver(PhantomData<ErasedKey>);
 
 impl Driver {
+    pub(crate) fn shutdown(&mut self) {}
+
     pub fn new(_: &ProactorBuilder) -> io::Result<Self> {
         Ok(Self(PhantomData))
     }
@@ -71,14 +79,6 @@ impl Driver {
 
     pub fn waker(&self) -> Waker {
         futures_util::task::noop_waker()
-    }
-
-    pub fn create_buffer_pool(&mut self, _: u16, _: usize) -> io::Result<BufferPool> {
-        Err(stub_error())
-    }
-
-    pub unsafe fn release_buffer_pool(&mut self, _: BufferPool) -> io::Result<()> {
-        Ok(())
     }
 
     pub fn pop_multishot(&mut self, _: &ErasedKey) -> Option<BufResult<usize, crate::sys::Extra>> {
