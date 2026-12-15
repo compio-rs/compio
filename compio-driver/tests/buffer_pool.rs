@@ -168,3 +168,52 @@ fn buffer_pool_recycle() {
     drop(pool);
     drop(buf);
 }
+
+#[cfg(io_uring)]
+#[test]
+fn buffer_pool_init_error_deallocates_buffers() {
+    use std::{
+        alloc::{Layout, alloc, dealloc},
+        mem::MaybeUninit,
+        ptr::NonNull,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use compio_driver::BufferAllocator;
+
+    static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+    static DEALLOCATED: AtomicUsize = AtomicUsize::new(0);
+
+    struct CountingAllocator;
+
+    impl BufferAllocator for CountingAllocator {
+        fn allocate(len: u32) -> NonNull<MaybeUninit<u8>> {
+            ALLOCATED.fetch_add(1, Ordering::Relaxed);
+            let layout = Layout::array::<MaybeUninit<u8>>(len as usize).unwrap();
+            let ptr = unsafe { alloc(layout) };
+            NonNull::new(ptr).expect("allocation failed").cast()
+        }
+
+        unsafe fn deallocate(ptr: NonNull<MaybeUninit<u8>>, len: u32) {
+            DEALLOCATED.fetch_add(1, Ordering::Relaxed);
+            let layout = Layout::array::<MaybeUninit<u8>>(len as usize).unwrap();
+            unsafe { dealloc(ptr.as_ptr().cast(), layout) };
+        }
+    }
+
+    let mut driver = ProactorBuilder::new()
+        .buffer_pool_allocator::<CountingAllocator>()
+        .buffer_pool_size(NonZeroU16::new(4).unwrap())
+        .buffer_pool_buffer_len(4096)
+        .buffer_pool_flag(u16::MAX)
+        .build()
+        .unwrap();
+    if !driver.driver_type().is_iouring() {
+        return;
+    }
+
+    let err = driver.buffer_pool().unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+    assert_eq!(ALLOCATED.load(Ordering::Relaxed), 4);
+    assert_eq!(DEALLOCATED.load(Ordering::Relaxed), 4);
+}
