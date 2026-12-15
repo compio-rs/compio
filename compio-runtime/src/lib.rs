@@ -298,13 +298,12 @@ impl Runtime {
     ///
     /// This thread pool is limited, and is also used by the driver for
     /// operations that don't have native asynchronous support. See
-    /// [`ProactorBuilder::thread_pool_limit`]. If all the threads are busy
-    /// when the task is submitted, the runtime thread blocks until one is
-    /// available.
+    /// [`ProactorBuilder::thread_pool_limit`]. If all threads are busy, the
+    /// task is queued without waiting for a worker to become available.
     ///
-    /// The task can be cancelled by dropping the returned [`JoinHandle`], but
-    /// the execution won't be interrupted if already started. In that case,
-    /// it runs to completion and the result is discarded.
+    /// Dropping the returned [`JoinHandle`] cancels the task if it has not
+    /// reached the pool. Once queued, it can still run to completion even if
+    /// it had not started when the handle was dropped. Its result is discarded.
     #[track_caller]
     pub fn spawn_blocking<T: Send + 'static>(
         &self,

@@ -1,5 +1,6 @@
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
+    sync::mpsc,
     time::Duration,
 };
 
@@ -66,14 +67,16 @@ fn disable() {
 #[test]
 fn small_pool() {
     let mut driver = Proactor::builder().thread_pool_limit(1).build().unwrap();
-    let clo = || {
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        BufResult(Ok(0), ())
-    };
+    let (release, blocked) = mpsc::channel();
+    let a = take_key(driver.push(Asyncify::new(move || {
+        blocked
+            .recv_timeout(Duration::from_secs(2))
+            .expect("submission must not wait for the occupied worker");
+        BufResult(Ok(1), ())
+    })));
+    let b = take_key(driver.push(Asyncify::new(|| BufResult(Ok(2), ()))));
+    release.send(()).unwrap();
 
-    let a = take_key(driver.push(Asyncify::new(clo)));
-    let b = take_key(driver.push(Asyncify::new(clo)));
-
-    wait_for(&mut driver, a).unwrap();
-    wait_for(&mut driver, b).unwrap();
+    assert_eq!(wait_for(&mut driver, a).0.unwrap(), 1);
+    assert_eq!(wait_for(&mut driver, b).0.unwrap(), 2);
 }
