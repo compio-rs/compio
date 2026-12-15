@@ -48,7 +48,7 @@ use std::{
 use compio_buf::{BufResult, IntoInner};
 use compio_driver::{AsRawFd, DriverType, OpCode, Proactor, ProactorBuilder, RawFd, op::Asyncify};
 pub use compio_driver::{BufferPool, ErrorExt};
-pub use compio_executor::{Clock, JoinError, JoinHandle, ResumeUnwind, SpawnMeta, console};
+pub use compio_executor::{Clock, JoinError, JoinHandle, ResumeUnwind, SpawnMeta, Timer, console};
 use compio_executor::{Executor, ExecutorConfig};
 use compio_log::{debug, instrument};
 
@@ -573,12 +573,12 @@ impl RuntimeBuilder {
     }
 
     /// Sets the [`Clock`] for adaptive scheduling and, with the `time` feature,
-    /// timers. Defaults to the system monotonic clock.
+    /// timers. Defaults to [`Timer::System`].
     ///
     /// If the clock is paused, ticks consume no measured time and the poll
     /// limit can grow to [`max_polls_per_tick`](Self::max_polls_per_tick).
     pub fn clock(&mut self, clock: Arc<dyn Clock>) -> &mut Self {
-        self.executor_config.clock = Some(clock);
+        self.executor_config.timer = Timer::Custom(clock);
         self
     }
 
@@ -596,7 +596,7 @@ impl RuntimeBuilder {
         let driver = proactor_builder.build()?;
         let executor = Executor::with_config(ExecutorConfig {
             waker: Some(driver.waker()),
-            clock: executor_config.clock.clone(),
+            timer: executor_config.timer.clone(),
             ..*executor_config
         });
         Ok(Runtime {
@@ -607,7 +607,7 @@ impl RuntimeBuilder {
             driver: Rc::new(RefCell::new(driver)),
             #[cfg(feature = "time")]
             timer_runtime: Rc::new(RefCell::new(TimerRuntime::new(
-                executor_config.clock.clone(),
+                executor_config.timer.clone(),
             ))),
         })
     }

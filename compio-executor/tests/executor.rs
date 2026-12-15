@@ -5,7 +5,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use compio_executor::{Executor, ExecutorConfig, JoinError, JoinHandle};
+use compio_executor::{Executor, ExecutorConfig, JoinError, JoinHandle, Timer};
 
 std::thread_local! {
     static EXE: Executor = Executor::new();
@@ -149,7 +149,7 @@ fn test_clock_is_only_used_for_adaptive_ticks() {
     let clock = Arc::new(StepClock(Mutex::new(start)));
     let mut exe = Executor::with_config(ExecutorConfig {
         max_polls_per_tick: 3,
-        clock: Some(clock.clone()),
+        timer: Timer::Custom(clock.clone()),
         ..Default::default()
     });
     for _ in 0..6 {

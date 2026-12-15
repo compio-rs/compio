@@ -2,7 +2,7 @@
 
 use std::{error::Error, fmt::Display, future::Future, time::Duration};
 
-pub use crate::Clock;
+pub use crate::{Clock, Timer};
 
 mod instant;
 pub use instant::Instant;
@@ -15,7 +15,7 @@ pub use future::{Interval, Sleep, Timeout};
 
 pub(crate) fn now() -> Instant {
     crate::Runtime::try_with_current(|rt| rt.timer_runtime.borrow().now())
-        .unwrap_or_else(|_| Instant::from_std(std::time::Instant::now()))
+        .unwrap_or_else(|_| Instant::from_std(Timer::System.now()))
 }
 
 /// Error returned by [`timeout`] or [`timeout_at`].
@@ -212,7 +212,7 @@ pub fn interval_at(start: impl Into<Instant>, period: Duration) -> Interval {
 
 #[test]
 fn timer_min_timeout() {
-    let mut runtime = TimerRuntime::new(None);
+    let mut runtime = TimerRuntime::new(Timer::System);
     assert_eq!(runtime.min_timeout(), None);
 
     let now = Instant::now();
