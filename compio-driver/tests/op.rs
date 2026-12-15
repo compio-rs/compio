@@ -178,7 +178,10 @@ fn register_multiple() {
         }
     }
 
-    driver.poll(None).unwrap();
+    // IOCP posts no completion if every read succeeded synchronously.
+    if !keys.is_empty() {
+        driver.poll(None).unwrap();
+    }
 
     // Cancel the entries to drop the ops, and decrease the ref count of fd.
     for key in keys {
