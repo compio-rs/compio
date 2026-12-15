@@ -53,6 +53,8 @@ bitflags::bitflags! {
         /// See io_uring_enter(2):
         /// <https://man7.org/linux/man-pages/man2/io_uring_enter.2.html>
         const NO_IOWAIT = 1 << 1;
+        /// Ordinary interrupt-driven rings can reap CQEs without entering.
+        const SKIP_EMPTY_ENTER = 1 << 2;
     }
 }
 
@@ -137,6 +139,13 @@ impl Driver {
         flags.set(
             DriverFlags::NO_IOWAIT,
             builder.sqpoll_idle.is_none() && inner.params().is_feature_no_iowait(),
+        );
+        flags.set(
+            DriverFlags::SKIP_EMPTY_ENTER,
+            !(inner.params().is_setup_sqpoll()
+                || inner.params().is_setup_iopoll()
+                || builder.coop_taskrun
+                || (builder.single_issuer && builder.defer_taskrun)),
         );
 
         Ok(Self {
@@ -479,6 +488,22 @@ impl Driver {
         !succeed | self.notifier.reset()
     }
 
+    fn needs_enter(&mut self, timeout: Option<Duration>, need_wait: bool) -> bool {
+        // A zero timeout alone can still request a completion or report a
+        // timeout.
+        if !self.in_flight.is_empty()
+            || need_wait
+            || timeout != Some(Duration::ZERO)
+            || !self.flags.contains(DriverFlags::SKIP_EMPTY_ENTER)
+        {
+            return true;
+        }
+
+        // Notifier and cancellation SQEs are not tracked in `in_flight`.
+        let sq = self.inner.submission();
+        !sq.is_empty() || sq.cq_overflow() || sq.taskrun()
+    }
+
     pub fn poll(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         instrument!(compio_log::Level::TRACE, "poll", ?timeout);
 
@@ -502,7 +527,9 @@ impl Driver {
             self.flags.remove(DriverFlags::NEED_PUSH_NOTIFIER);
         }
 
-        self.submit_auto(timeout, need_wait)?;
+        if self.needs_enter(timeout, need_wait) {
+            self.submit_auto(timeout, need_wait)?;
+        }
 
         self.notifier.set_awake();
         self.poll_entries();
