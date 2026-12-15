@@ -19,7 +19,7 @@ async fn main_with_runtime_args() {}
 #[compio::test(
     crate = compio_alias,
     max_polls_per_tick = 8,
-    target_tick_duration = std::time::Duration::from_micros(250),
+    tick_interval = std::time::Duration::from_micros(250),
     with_proactor(driver_type = DriverType::Poll)
 )]
 async fn main_with_multiple_args() {}

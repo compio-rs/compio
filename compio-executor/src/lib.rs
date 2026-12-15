@@ -120,7 +120,7 @@ pub struct Executor {
     ptr: NonNull<Shared>,
     max_polls_per_tick: u32,
     poll_limit: Cell<u32>,
-    target_tick_duration: Option<Duration>,
+    tick_interval: Option<Duration>,
     timer: Timer,
 }
 
@@ -140,7 +140,7 @@ pub struct ExecutorConfig {
     /// `None` keeps the poll limit fixed. Otherwise the executor adjusts it
     /// up to [`max_polls_per_tick`](Self::max_polls_per_tick). The target is
     /// not a deadline: a running task cannot be preempted.
-    pub target_tick_duration: Option<Duration>,
+    pub tick_interval: Option<Duration>,
 
     /// Time source for adaptive ticks. Defaults to [`Timer::System`].
     ///
@@ -160,7 +160,7 @@ impl Default for ExecutorConfig {
         Self {
             local_queue_size: 64,
             max_polls_per_tick: 61,
-            target_tick_duration: None,
+            tick_interval: None,
             timer: Timer::System,
             waker: None,
         }
@@ -217,24 +217,24 @@ impl Executor {
             ptr: unsafe { NonNull::new_unchecked(ptr) },
             max_polls_per_tick: config.max_polls_per_tick,
             poll_limit: Cell::default(),
-            target_tick_duration: None,
+            tick_interval: None,
             timer: config.timer,
         };
-        executor.set_target_tick_duration(config.target_tick_duration);
+        executor.set_tick_interval(config.tick_interval);
         executor
     }
 
-    /// Change the [target tick duration](ExecutorConfig::target_tick_duration).
+    /// Change the [tick interval](ExecutorConfig::tick_interval).
     ///
     /// `Some` restarts adaptation at one poll. A zero duration keeps the
     /// limit at one poll. `None` restores the configured maximum.
-    pub fn set_target_tick_duration(&mut self, target: Option<Duration>) {
+    pub fn set_tick_interval(&mut self, target: Option<Duration>) {
         self.poll_limit.set(if target.is_some() {
             self.max_polls_per_tick.min(1)
         } else {
             self.max_polls_per_tick
         });
-        self.target_tick_duration = target.filter(|t| self.max_polls_per_tick > 1 && !t.is_zero());
+        self.tick_interval = target.filter(|t| self.max_polls_per_tick > 1 && !t.is_zero());
     }
 
     /// Spawn a future onto the executor.
@@ -263,7 +263,7 @@ impl Executor {
 
     /// Append cross-thread wakes to the ready queue and poll tasks in FIFO
     /// order up to [`max_polls_per_tick`](ExecutorConfig::max_polls_per_tick)
-    /// times. A [target duration](ExecutorConfig::target_tick_duration) can
+    /// times. A configured [tick interval](ExecutorConfig::tick_interval) can
     /// end the tick earlier.
     ///
     /// Return whether the ready queue is still nonempty after the tick.
@@ -272,7 +272,7 @@ impl Executor {
         self.shared().drain_sync(queue);
 
         let limit = self.poll_limit.get();
-        if let Some(target) = self.target_tick_duration {
+        if let Some(target) = self.tick_interval {
             if !queue.has_hot() {
                 return false;
             }

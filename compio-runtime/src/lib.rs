@@ -543,7 +543,7 @@ impl RuntimeBuilder {
     /// Sets the maximum number of task polls between checks for I/O and timers.
     ///
     /// Defaults to 61. This limit also applies when a
-    /// [`target_tick_duration`](Self::target_tick_duration) is set.
+    /// [`tick_interval`](Self::tick_interval) is set.
     pub fn max_polls_per_tick(&mut self, max: u32) -> &mut Self {
         self.executor_config.max_polls_per_tick = max;
         self
@@ -556,10 +556,9 @@ impl RuntimeBuilder {
     /// [`max_polls_per_tick`](Self::max_polls_per_tick) using the runtime's
     /// [clock](Self::clock).
     ///
-    /// This is not a deadline. A slow task or a sudden change in workload can
-    /// make a tick exceed `target`. A zero target limits ticks to one poll.
-    pub fn target_tick_duration(&mut self, target: Duration) -> &mut Self {
-        self.executor_config.target_tick_duration = Some(target);
+    /// A zero target limits ticks to one poll.
+    pub fn tick_interval(&mut self, target: Duration) -> &mut Self {
+        self.executor_config.tick_interval = Some(target);
         self
     }
 

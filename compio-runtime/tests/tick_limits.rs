@@ -6,7 +6,7 @@ const CAP: u32 = 13;
 
 fn polls_per_tick(target: Duration) -> [u32; 8] {
     let runtime = Runtime::builder()
-        .target_tick_duration(target)
+        .tick_interval(target)
         .max_polls_per_tick(CAP)
         .build()
         .unwrap();
@@ -40,7 +40,7 @@ fn zero_target_polls_once_per_tick() {
 }
 
 #[test]
-fn virtual_time_controls_tick_duration() {
+fn virtual_time_controls_tick_interval() {
     use std::{
         sync::{Arc, Mutex},
         time::Instant,
@@ -61,7 +61,7 @@ fn virtual_time_controls_tick_duration() {
     let runtime = Runtime::builder()
         .clock(clock.clone())
         .max_polls_per_tick(2)
-        .target_tick_duration(target)
+        .tick_interval(target)
         .build()
         .unwrap();
 

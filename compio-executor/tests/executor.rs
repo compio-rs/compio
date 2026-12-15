@@ -160,7 +160,7 @@ fn test_clock_is_only_used_for_adaptive_ticks() {
     assert_eq!(exe.num_alive_tasks(), 3);
     assert_eq!(*clock.0.lock().unwrap(), start);
 
-    exe.set_target_tick_duration(Some(Duration::from_secs(1)));
+    exe.set_tick_interval(Some(Duration::from_secs(1)));
     assert!(exe.tick());
     assert!(exe.tick());
     assert!(!exe.tick());
