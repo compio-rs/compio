@@ -112,9 +112,6 @@ impl CancelToken {
             let token = self.0.driver.borrow_mut().register_cancel(key);
             let mut tokens = self.0.tokens.borrow_mut();
             if tokens.len() == tokens.capacity() {
-                // Expired weak keys retain the operation allocations. Sweep
-                // before growing and leave room for another batch of live keys
-                // so a nearly full set won't be scanned on every registration.
                 tokens.retain(Cancel::is_alive);
                 let live = tokens.len();
                 if live > tokens.capacity() / 2 {
