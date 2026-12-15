@@ -284,6 +284,10 @@ impl Proactor {
     /// This method resets the internal notified state, so that the waker to the
     /// driver will wake up the driver fd through syscalls after this method is
     /// called.
+    ///
+    /// With [`IOPOLL`](ProactorBuilder::iopoll), this always returns `true`.
+    /// Drive completions with [`poll`](Self::poll) instead of waiting on the
+    /// ring fd.
     pub fn flush(&mut self) -> bool {
         self.driver.flush()
     }
@@ -348,6 +352,19 @@ impl Proactor {
     /// Create a waker to interrupt the inner driver.
     pub fn waker(&self) -> Waker {
         self.driver.waker()
+    }
+
+    /// Enable an io-uring instance created with
+    /// [`r_disabled`](ProactorBuilder::r_disabled) after registering resources.
+    ///
+    /// This can only be done once. Other drivers return
+    /// [`Unsupported`](io::ErrorKind::Unsupported).
+    pub fn enable_rings(&mut self) -> io::Result<()> {
+        #[cfg(io_uring)]
+        if let Some(driver) = self.driver.as_iour_mut() {
+            return driver.enable_rings();
+        }
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     /// Register file descriptors for fixed-file operations with io_uring.
@@ -575,9 +592,16 @@ impl ThreadPoolBuilder {
 pub struct ProactorBuilder {
     capacity: u32,
     pool_builder: ThreadPoolBuilder,
+    iopoll: bool,
+    hybrid_iopoll: bool,
     sqpoll_idle: Option<Duration>,
     sqpoll_cpu: Option<u32>,
     cqsize: Option<u32>,
+    clamp: bool,
+    attach_wq: Option<RawFd>,
+    r_disabled: bool,
+    submit_all: bool,
+    no_sqarray: bool,
     single_issuer: bool,
     coop_taskrun: bool,
     taskrun_flag: bool,
@@ -608,9 +632,16 @@ impl ProactorBuilder {
         Self {
             capacity: 1024,
             pool_builder: ThreadPoolBuilder::new(),
+            iopoll: false,
+            hybrid_iopoll: false,
             sqpoll_idle: None,
             sqpoll_cpu: None,
             cqsize: None,
+            clamp: false,
+            attach_wq: None,
+            r_disabled: false,
+            submit_all: false,
+            no_sqarray: false,
             single_issuer: false,
             coop_taskrun: false,
             taskrun_flag: false,
@@ -637,6 +668,13 @@ impl ProactorBuilder {
     /// greater than `capacity`.
     pub fn cqsize(&mut self, cqsize: u32) -> &mut Self {
         self.cqsize = Some(cqsize);
+        self
+    }
+
+    /// Clamp the io-uring submission and completion queue sizes to the
+    /// kernel limits instead of failing to build an oversized ring.
+    pub fn clamp(&mut self, enable: bool) -> &mut Self {
+        self.clamp = enable;
         self
     }
 
@@ -685,6 +723,27 @@ impl ProactorBuilder {
         self.pool_builder.create_or_reuse()
     }
 
+    /// Poll the storage device for io-uring completions instead of relying
+    /// on interrupts. This trades CPU time for lower latency.
+    ///
+    /// Use a dedicated ring for direct I/O. Reads and writes require
+    /// `O_DIRECT` and a filesystem and device that support polling. Most
+    /// other opcodes, including socket operations, are not supported.
+    /// Use [`Proactor::poll`] to drive completions, not the ring fd.
+    pub fn iopoll(&mut self, enable: bool) -> &mut Self {
+        self.iopoll = enable;
+        self
+    }
+
+    /// Enable [`IOPOLL`](Self::iopoll) with a short delay before the kernel
+    /// starts polling, based on the expected I/O latency (Linux 6.13+).
+    ///
+    /// This implies `iopoll` even if it was not set separately.
+    pub fn hybrid_iopoll(&mut self, enable: bool) -> &mut Self {
+        self.hybrid_iopoll = enable;
+        self
+    }
+
     /// Set `io-uring` sqpoll idle duration,
     ///
     /// This will also enable io-uring's sqpoll feature.
@@ -712,6 +771,38 @@ impl ProactorBuilder {
     ///   will return an error when building the proactor.
     pub fn sqpoll_cpu(&mut self, cpu: u32) -> &mut Self {
         self.sqpoll_cpu = Some(cpu);
+        self
+    }
+
+    /// Share another io-uring instance's kernel worker pool. Keep `fd` open
+    /// until [`build`](Self::build) returns. This does not share Compio's
+    /// [`AsyncifyPool`].
+    pub fn attach_wq(&mut self, fd: RawFd) -> &mut Self {
+        self.attach_wq = Some(fd);
+        self
+    }
+
+    /// Create the io-uring instance with submissions disabled (Linux 5.10+).
+    ///
+    /// Register resources, then call [`Proactor::enable_rings`] before
+    /// submitting operations or polling. When using a runtime, call
+    /// `Runtime::enable_rings` before `block_on`.
+    pub fn r_disabled(&mut self, enable: bool) -> &mut Self {
+        self.r_disabled = enable;
+        self
+    }
+
+    /// Continue submitting an io-uring batch after a submission error
+    /// (Linux 5.18+). Failed operations still report their errors.
+    pub fn submit_all(&mut self, enable: bool) -> &mut Self {
+        self.submit_all = enable;
+        self
+    }
+
+    /// Let io-uring consume submission entries in order without a separate
+    /// index array (Linux 6.6+).
+    pub fn no_sqarray(&mut self, enable: bool) -> &mut Self {
+        self.no_sqarray = enable;
         self
     }
 
