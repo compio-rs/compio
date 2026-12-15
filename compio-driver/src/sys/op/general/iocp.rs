@@ -1,8 +1,8 @@
 use windows_sys::Win32::{
     Storage::FileSystem::{ReadFile, WriteFile},
     System::{
-        IO::{DeviceIoControl, OVERLAPPED},
-        Pipes::ConnectNamedPipe,
+        IO::{DeviceIoControl as Win32DeviceIoControl, OVERLAPPED},
+        Pipes::ConnectNamedPipe as Win32ConnectNamedPipe,
     },
 };
 
@@ -126,7 +126,7 @@ unsafe impl<S: AsFd> OpCode for ConnectNamedPipe<S> {
     type Control = ();
 
     unsafe fn operate(&mut self, _: &mut (), optr: *mut OVERLAPPED) -> Poll<io::Result<usize>> {
-        let res = unsafe { ConnectNamedPipe(self.fd.as_fd().as_raw_fd() as _, optr) };
+        let res = unsafe { Win32ConnectNamedPipe(self.fd.as_fd().as_raw_fd() as _, optr) };
         win32_result(res, 0)
     }
 
@@ -181,7 +181,7 @@ unsafe impl<S: AsFd, I: IoBuf, O: IoBufMut> OpCode for DeviceIoControl<S, I, O> 
 
         let mut transferred = 0;
         let res = unsafe {
-            DeviceIoControl(
+            Win32DeviceIoControl(
                 fd,
                 self.ioctl_code,
                 input.ptr() as _,
