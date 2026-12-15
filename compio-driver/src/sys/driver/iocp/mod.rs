@@ -144,17 +144,14 @@ impl Driver {
         // here.
         let mut key = unsafe { key.freeze() };
 
-        let mut closure = move || {
+        let closure = move || {
             let res = key.as_mut().operate_blocking();
             let entry = Entry::new(key.into_inner(), res);
             _ = tx.send(entry);
             notify.wake();
         };
 
-        while let Err(e) = self.pool.dispatch(closure) {
-            closure = e.0;
-            std::thread::yield_now();
-        }
+        self.pool.enqueue(closure);
     }
 
     pub fn flush(&mut self) -> bool {

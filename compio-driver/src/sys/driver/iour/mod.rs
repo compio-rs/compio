@@ -461,15 +461,12 @@ impl Driver {
         // SAFETY: we're submitting into the driver, so it's safe to freeze
         // here.
         let mut key = unsafe { key.freeze() };
-        let mut closure = move || {
+        let closure = move || {
             let res = catch_unwind_io(AssertUnwindSafe(|| key.as_mut().carrier.call_blocking()));
             let _ = completed.send(Entry::new(key.into_inner(), res));
             waker.wake();
         };
-        while let Err(e) = self.pool.dispatch(closure) {
-            closure = e.0;
-            std::thread::yield_now();
-        }
+        self.pool.enqueue(closure);
     }
 
     pub fn flush(&mut self) -> bool {

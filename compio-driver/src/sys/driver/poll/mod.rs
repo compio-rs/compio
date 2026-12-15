@@ -376,7 +376,7 @@ impl Driver {
         // here.
         let mut key = unsafe { key.freeze() };
 
-        let mut closure = move || {
+        let closure = move || {
             let operate = || match key.as_mut().carrier.operate() {
                 Poll::Pending => unreachable!("this operation is not non-blocking"),
                 Poll::Ready(res) => res,
@@ -386,10 +386,7 @@ impl Driver {
             waker.wake();
         };
 
-        while let Err(e) = self.pool.dispatch(closure) {
-            closure = e.0;
-            std::thread::yield_now();
-        }
+        self.pool.enqueue(closure);
     }
 
     pub fn flush(&mut self) -> bool {
