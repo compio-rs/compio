@@ -1,7 +1,5 @@
 //! `h2`, written against `tokio::io`, over `PollFd` sockets and TLS streams.
 
-#![allow(deprecated)] // FIXME: `ring` is deprecated in `rustls`.
-
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -13,7 +11,6 @@ use compio_runtime::fd::PollFd;
 use compio_tls::{TlsAcceptor, TlsConnector};
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
-    crypto::ring::default_provider,
     pki_types::{CertificateDer, PrivateKeyDer},
 };
 
@@ -92,7 +89,7 @@ async fn h2_over_tls() {
         .unwrap();
     let cert = CertificateDer::from(cert.der().to_vec());
     let key = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
-    let provider = Arc::new(default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 
     let mut server = ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()

@@ -48,7 +48,6 @@ rustls = ["connect", "compio-tls/rustls", "tungstenite/__rustls-tls"]
 rustls-platform-verifier = ["rustls", "dep:rustls-platform-verifier"]
 rustls-native-certs = ["rustls", "dep:rustls-native-certs"]
 webpki-roots = ["rustls", "dep:webpki-roots"]
-ring = ["rustls", "compio-tls/ring"]
 
 [[example]]
 name = "client_tls"

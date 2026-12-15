@@ -75,7 +75,9 @@ async fn create_insecure_tls_connector() -> Result<TlsConnector, Box<dyn std::er
         }
     }
 
-    let config = ClientConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAllVerifier))
         .with_no_client_auth();

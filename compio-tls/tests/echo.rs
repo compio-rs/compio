@@ -1,11 +1,13 @@
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 
 use compio_runtime::{JoinHandle, fd::PollFd};
-use compio_tls::{TlsAcceptor, TlsConnector};
+use compio_tls::{TlsAcceptor, TlsConnector, TlsStream};
 use futures_util::{AsyncReadExt, AsyncWriteExt};
 use socket2::{Domain, Protocol, Socket, Type};
 
-async fn start_server(acceptor: TlsAcceptor) -> (SocketAddr, JoinHandle<()>) {
+async fn start_server(
+    acceptor: TlsAcceptor,
+) -> (SocketAddr, JoinHandle<TlsStream<PollFd<Socket>>>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -19,11 +21,12 @@ async fn start_server(acceptor: TlsAcceptor) -> (SocketAddr, JoinHandle<()>) {
         stream.flush().await.unwrap();
         stream.close().await.unwrap();
         assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        stream
     });
     (addr, server)
 }
 
-async fn connect(connector: TlsConnector, addr: SocketAddr) {
+async fn connect(connector: TlsConnector, addr: SocketAddr) -> TlsStream<PollFd<Socket>> {
     let stream = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
     let stream = PollFd::new(stream).unwrap();
     stream.connect(&addr.into()).await.unwrap();
@@ -34,7 +37,8 @@ async fn connect(connector: TlsConnector, addr: SocketAddr) {
     let mut res = vec![];
     stream.read_to_end(&mut res).await.unwrap();
     assert_eq!(res, b"Hello world!");
-    stream.close().await.unwrap()
+    stream.close().await.unwrap();
+    stream
 }
 
 #[cfg(feature = "native-tls")]
@@ -82,7 +86,6 @@ async fn native() {
 }
 
 #[cfg(feature = "rustls")]
-#[allow(deprecated)] // FIXME: `builder()` is deprecated in `rustls`.
 #[compio_macros::test]
 async fn rtls() {
     use std::sync::Arc;
@@ -92,8 +95,11 @@ async fn rtls() {
     let rcgen::CertifiedKey { cert, signing_key } =
         rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
 
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let acceptor = TlsAcceptor::from(Arc::new(
-        rustls::ServerConfig::builder()
+        rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.der().clone()],
@@ -111,13 +117,36 @@ async fn rtls() {
     store.add(cert.der().clone()).unwrap();
 
     let connector = TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(store)
             .with_no_client_auth(),
     ));
 
-    connect(connector, addr).await;
-    server.await.unwrap();
+    let client_stream = connect(connector, addr).await;
+    assert_eq!(
+        client_stream
+            .get_ref_as_rustls_client()
+            .unwrap()
+            .get_ref()
+            .1
+            .peer_certificates()
+            .unwrap()
+            .first()
+            .unwrap(),
+        cert.der()
+    );
+    let server_stream = server.await.unwrap();
+    assert_eq!(
+        server_stream
+            .get_ref_as_rustls_server()
+            .unwrap()
+            .get_ref()
+            .1
+            .server_name(),
+        Some("localhost")
+    );
 }
 
 #[cfg(feature = "py-dynamic-openssl")]
