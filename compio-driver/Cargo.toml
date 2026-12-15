@@ -22,11 +22,13 @@ targets = [
 # Workspace dependencies
 compio-buf = { workspace = true }
 compio-log = { workspace = true }
+compio-task = { workspace = true }
 
 compio-send-wrapper = { workspace = true }
 
 # Utils
 flume = { workspace = true, default-features = false }
+futures-channel = { workspace = true }
 futures-util = { workspace = true }
 socket2 = { workspace = true, features = ["all"] }
 thin-cell = { workspace = true, features = ["weak"] }

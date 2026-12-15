@@ -12,12 +12,12 @@
 )]
 
 use std::{
-    any::Any,
     cell::Cell,
     fmt::{self, Debug},
     ptr::NonNull,
     sync::Arc,
     task::Waker,
+    thread::Result as PanicResult,
     time::{Duration, Instant},
 };
 
@@ -32,9 +32,10 @@ mod waker;
 
 use compio_log::{instrument, trace};
 use compio_send_wrapper::SendWrapper;
+pub use compio_task::{JoinError, ResumeUnwind};
 pub use console::SpawnMeta;
 use crossbeam_queue::SegQueue;
-pub use join_handle::{JoinError, JoinHandle, ResumeUnwind};
+pub use join_handle::JoinHandle;
 use util::panic_guard;
 
 cfg_select! {
@@ -70,9 +71,6 @@ cfg_select! {
         }
     }
 }
-
-pub(crate) type PanicResult<T> = Result<T, Panic>;
-pub(crate) type Panic = Box<dyn Any + Send + 'static>;
 
 /// A source of monotonic time for adaptive scheduling and runtime timers.
 pub trait Clock: Send + Sync + 'static {

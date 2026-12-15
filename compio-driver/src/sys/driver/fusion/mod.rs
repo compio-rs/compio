@@ -4,7 +4,10 @@ pub use iour::{IourOpCode, OpEntry};
 pub use poll::{Decision, OpType, PollOpCode, WaitArg};
 
 use super::{iour, poll};
-use crate::sys::{extra::FuseExtra, prelude::*};
+use crate::{
+    AsyncifyPool, CompletionQueue,
+    sys::{extra::FuseExtra, prelude::*},
+};
 
 mod op;
 pub use op::*;
@@ -69,6 +72,13 @@ impl Driver {
         match &self.fuse {
             FuseDriver::Poll(driver) => driver.driver_type(),
             FuseDriver::IoUring(driver) => driver.driver_type(),
+        }
+    }
+
+    pub fn blocking_pool(&self) -> &AsyncifyPool<CompletionQueue> {
+        match &self.fuse {
+            FuseDriver::Poll(driver) => driver.blocking_pool(),
+            FuseDriver::IoUring(driver) => driver.blocking_pool(),
         }
     }
 

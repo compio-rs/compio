@@ -53,14 +53,14 @@ pub(crate) trait CancelOnDrop {
     /// Wait up to `timeout` for more completions.
     fn wait_pending(&mut self, timeout: Duration) -> io::Result<()>;
 
-    /// Cancel the in-flight operations and wait for them to be released.
-    fn shutdown(&mut self, timeout: Duration) {
+    /// Cancel kernel operations and return the shared drop deadline.
+    fn shutdown(&mut self, timeout: Duration) -> Instant {
         let deadline = Instant::now() + timeout;
 
         // Reap whatever has already finished, so that a driver that is only
         // dropping stale completions does not cancel anything.
         if self.reap_pending() == 0 {
-            return;
+            return deadline;
         }
 
         self.cancel_pending();
@@ -97,6 +97,7 @@ pub(crate) trait CancelOnDrop {
                 Self::KIND
             );
         }
+        deadline
     }
 }
 

@@ -15,6 +15,7 @@ members = [
     "compio-runtime",
     "compio-executor",
     "compio-signal",
+    "compio-task",
     "compio-term",
     "compio-tls",
     "compio-ws",
@@ -39,6 +40,7 @@ compio-fs = { path = "./compio-fs", version = "0.13.0-beta.2" }
 compio-io = { path = "./compio-io", version = "0.11.0-beta.2" }
 compio-net = { path = "./compio-net", version = "0.13.0-beta.2" }
 compio-signal = { path = "./compio-signal", version = "0.10.1" }
+compio-task = { path = "./compio-task", version = "0.1.0-beta.1" }
 compio-term = { path = "./compio-term", version = "0.1.1" }
 compio-dispatcher = { path = "./compio-dispatcher", version = "0.12.0-beta.2" }
 compio-log = { path = "./compio-log", version = "0.3.0-beta.1" }

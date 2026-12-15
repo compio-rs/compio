@@ -63,10 +63,15 @@ impl<C: ?Sized> RawOp<C> {
 }
 
 impl<C: Carry + ?Sized> RawOp<C> {
+    /// Transfer result resources even when no future will receive them.
+    pub(crate) fn apply_result(&mut self, res: &io::Result<usize>) {
+        // SAFETY: The driver delivers the result to the op that produced it.
+        unsafe { Carry::set_result(&mut self.carrier, res, &self.extra) };
+    }
+
     /// Complete the op and wake up the future if a waker is set.
     pub(crate) fn set_result(&mut self, res: io::Result<usize>) {
-        // SAFETY: The driver delivers the result to the op that produced it.
-        unsafe { Carry::set_result(&mut self.carrier, &res, &self.extra) };
+        self.apply_result(&res);
         if let PushEntry::Pending(Some(w)) = mem::replace(&mut self.result, PushEntry::Ready(res)) {
             w.wake();
         }
