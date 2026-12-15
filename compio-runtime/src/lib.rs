@@ -70,16 +70,49 @@ fn not_in_compio_runtime() -> ! {
 /// It is a thread-local runtime, meaning it cannot be sent to other threads.
 #[derive(Clone)]
 pub struct Runtime {
-    executor: Rc<Executor>,
+    scheduler: Rc<Scheduler>,
     driver: Rc<RefCell<Proactor>>,
     #[cfg(feature = "time")]
     timer_runtime: Rc<RefCell<TimerRuntime>>,
 }
 
+struct Scheduler {
+    executor: Executor,
+    deferred: RefCell<Vec<Waker>>,
+}
+
+impl Scheduler {
+    fn wake_deferred(&self) {
+        let mut wakers = {
+            let mut deferred = self.deferred.borrow_mut();
+            if deferred.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *deferred)
+        };
+
+        // A waker may reenter the runtime. Leave any newly deferred wakes
+        // queued for the next driver poll.
+        for waker in wakers.drain(..) {
+            waker.wake();
+        }
+
+        let mut deferred = self.deferred.borrow_mut();
+        if deferred.capacity() == 0 {
+            *deferred = wakers;
+        }
+    }
+
+    fn clear(&self) {
+        self.executor.clear();
+        drop(self.deferred.take());
+    }
+}
+
 impl Debug for Runtime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("Runtime");
-        s.field("executor", &self.executor);
+        s.field("executor", &self.scheduler.executor);
         s.field("driver", &"...");
         #[cfg(feature = "time")]
         s.field("timer_runtime", &"...");
@@ -161,7 +194,7 @@ impl Runtime {
     ///
     /// The return value indicates whether there are still tasks in the queue.
     pub fn run(&self) -> bool {
-        self.executor.tick()
+        self.scheduler.executor.tick()
     }
 
     /// Low level API to control the runtime.
@@ -209,7 +242,7 @@ impl Runtime {
             Err(payload) => {
                 // Pending tasks must be cleared after the active unwind has
                 // ended so their futures can be dropped safely.
-                self.enter(|| self.executor.clear());
+                self.enter(|| self.scheduler.clear());
                 resume_unwind(payload)
             }
         }
@@ -239,7 +272,7 @@ impl Runtime {
         future: F,
         meta: SpawnMeta,
     ) -> JoinHandle<F::Output> {
-        self.executor.spawn_at(future, meta)
+        self.scheduler.executor.spawn_at(future, meta)
     }
 
     /// Returns the number of alive tasks in the runtime.
@@ -257,7 +290,7 @@ impl Runtime {
     /// [`spawn_blocking`]: Self::spawn_blocking
     /// [`block_on`]: Self::block_on
     pub fn num_alive_tasks(&self) -> usize {
-        self.executor.num_alive_tasks()
+        self.scheduler.executor.num_alive_tasks()
     }
 
     /// Spawns a blocking task in the driver's thread pool, returning a handle
@@ -338,7 +371,12 @@ impl Runtime {
     /// Low level API to control the runtime.
     ///
     /// Get the timeout value to be passed to [`Proactor::poll`].
+    ///
+    /// Returns zero if a wake is deferred until the next driver poll.
     pub fn current_timeout(&self) -> Option<Duration> {
+        if !self.scheduler.deferred.borrow().is_empty() {
+            return Some(Duration::ZERO);
+        }
         #[cfg(not(feature = "time"))]
         let timeout = None;
         #[cfg(feature = "time")]
@@ -360,11 +398,18 @@ impl Runtime {
     /// Low level API to control the runtime.
     ///
     /// Poll the inner proactor with a custom timeout.
+    ///
+    /// This does not block if a wake is deferred until the next driver poll.
     pub fn poll_with(&self, timeout: Option<Duration>) {
         instrument!(compio_log::Level::DEBUG, "poll_with");
 
-        let mut driver = self.driver.borrow_mut();
-        match driver.poll(timeout) {
+        let timeout =
+            if timeout != Some(Duration::ZERO) && !self.scheduler.deferred.borrow().is_empty() {
+                Some(Duration::ZERO)
+            } else {
+                timeout
+            };
+        match self.driver.borrow_mut().poll(timeout) {
             Ok(()) => {}
             Err(e) => match e.kind() {
                 io::ErrorKind::TimedOut | io::ErrorKind::Interrupted => {
@@ -375,6 +420,7 @@ impl Runtime {
         }
         #[cfg(feature = "time")]
         self.timer_runtime.borrow_mut().wake();
+        self.scheduler.wake_deferred();
     }
 
     /// Get buffer pool of the runtime.
@@ -432,13 +478,11 @@ impl Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         // this is not the last runtime reference, no need to clear
-        if Rc::strong_count(&self.executor) > 1 {
+        if Rc::strong_count(&self.scheduler) > 1 {
             return;
         }
 
-        self.enter(|| {
-            self.executor.clear();
-        })
+        self.enter(|| self.scheduler.clear());
     }
 }
 
@@ -550,7 +594,10 @@ impl RuntimeBuilder {
             waker: Some(driver.waker()),
         });
         Ok(Runtime {
-            executor: Rc::new(executor),
+            scheduler: Rc::new(Scheduler {
+                executor,
+                deferred: RefCell::default(),
+            }),
             driver: Rc::new(RefCell::new(driver)),
             #[cfg(feature = "time")]
             timer_runtime: Rc::new(RefCell::new(TimerRuntime::new(clock.clone()))),
