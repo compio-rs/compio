@@ -28,19 +28,6 @@ fn poll_task_with_extra<T: OpCode>(
     })
 }
 
-fn poll_multishot<T: OpCode>(
-    driver: &mut Proactor,
-    waker: &Waker,
-    key: &Key<T>,
-) -> Option<BufResult<usize, Extra>> {
-    instrument!(compio_log::Level::DEBUG, "poll_multishot", ?key);
-    if let Some(res) = driver.pop_multishot(key) {
-        return Some(res);
-    }
-    driver.update_waker(key, waker);
-    None
-}
-
 fn submit_raw<T: OpCode + 'static>(
     driver: &mut Proactor,
     op: T,
