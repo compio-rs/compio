@@ -142,7 +142,17 @@ impl BufferPoolRoot {
         let bufs = (0..num_of_bufs.next_power_of_two())
             .map(|_| Some((alloc.allocate)(size)))
             .collect::<Vec<_>>();
-        let ctrl = unsafe { BufControl::new(driver, &bufs, size, flags) }?;
+        let ctrl = match unsafe { BufControl::new(driver, &bufs, size, flags) } {
+            Ok(ctrl) => ctrl,
+            Err(e) => {
+                for buf in bufs.into_iter().flatten() {
+                    // SAFETY: The control block was not created, so nothing
+                    // else refers to the buffers.
+                    unsafe { (alloc.deallocate)(buf, size) };
+                }
+                return Err(e);
+            }
+        };
 
         Ok(Self {
             shared: Shared {
