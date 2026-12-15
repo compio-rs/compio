@@ -743,7 +743,8 @@ impl ProactorBuilder {
     /// Allows io-uring driver to know if any cqe's are available when try to
     /// push an sqe to the submission queue.
     ///
-    /// This should be enabled with [`coop_taskrun`](Self::coop_taskrun)
+    /// Use this with [`coop_taskrun`](Self::coop_taskrun). The driver enables
+    /// it automatically when [`defer_taskrun`](Self::defer_taskrun) is active.
     ///
     /// # Notes
     ///
@@ -759,7 +760,9 @@ impl ProactorBuilder {
     ///
     /// This is only applied when [`single_issuer`](Self::single_issuer) is
     /// enabled. The kernel requires `IORING_SETUP_SINGLE_ISSUER` for
-    /// `IORING_SETUP_DEFER_TASKRUN`.
+    /// `IORING_SETUP_DEFER_TASKRUN`. The driver also enables
+    /// [`taskrun_flag`](Self::taskrun_flag) so nonblocking polls can process
+    /// deferred completions.
     ///
     /// # Notes
     ///
