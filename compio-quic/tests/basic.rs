@@ -27,16 +27,18 @@ async fn handshake_timeout() {
     let mut client_config = ClientBuilder::new_with_no_server_verification().build();
     client_config.transport_config(Arc::new(transport_config));
 
-    let start = Instant::now();
-    match endpoint
+    let connecting = endpoint
         .connect(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1),
             "localhost",
             Some(client_config),
         )
-        .unwrap()
-        .await
-    {
+        .unwrap();
+
+    // The idle timer starts on first transmit, after synchronous TLS key
+    // generation.
+    let start = Instant::now();
+    match connecting.await {
         Err(ConnectionError::TimedOut) => {}
         Err(e) => panic!("unexpected error: {e:?}"),
         Ok(_) => panic!("unexpected success"),
