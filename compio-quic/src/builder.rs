@@ -1,5 +1,3 @@
-#![allow(deprecated)] // FIXME: `builder()` is deprecated in `rustls`.
-
 use std::{future::Future, io, sync::Arc};
 
 use compio_net::ToSocketAddrsAsync;
