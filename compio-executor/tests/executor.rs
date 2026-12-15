@@ -5,7 +5,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use compio_executor::{Executor, JoinError, JoinHandle};
+use compio_executor::{Executor, ExecutorConfig, JoinError, JoinHandle};
 
 std::thread_local! {
     static EXE: Executor = Executor::new();
@@ -95,6 +95,37 @@ fn test_executor_runs_to_completion() {
         assert_eq!(values.iter().filter(|(t, _)| *t == "a").count(), 5);
         assert_eq!(values.iter().filter(|(t, _)| *t == "b").count(), 3);
     });
+}
+
+#[test]
+fn test_final_self_wake_preserves_ready_order() {
+    let exe = std::rc::Rc::new(Executor::with_config(ExecutorConfig {
+        max_interval: 1,
+        ..Default::default()
+    }));
+    let order = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let inner = exe.clone();
+    let first = order.clone();
+    exe.spawn(std::future::poll_fn(move |cx| {
+        first.borrow_mut().push(1);
+        cx.waker().wake_by_ref();
+        cx.waker().wake_by_ref();
+        let last = first.clone();
+        inner
+            .spawn(async move { last.borrow_mut().push(3) })
+            .detach();
+        Poll::Ready(())
+    }))
+    .detach();
+    let second = order.clone();
+    exe.spawn(async move { second.borrow_mut().push(2) })
+        .detach();
+
+    assert!(exe.tick());
+    assert!(exe.tick());
+    assert!(!exe.tick());
+    assert_eq!(*order.borrow(), [1, 2, 3]);
+    assert_eq!(exe.num_alive_tasks(), 0);
 }
 
 #[test]
