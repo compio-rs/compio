@@ -11,7 +11,14 @@
     html_favicon_url = "https://github.com/compio-rs/compio-logo/raw/refs/heads/master/generated/colored-bold.svg"
 )]
 
-use std::{any::Any, fmt::Debug, ptr::NonNull, task::Waker};
+use std::{
+    any::Any,
+    cell::Cell,
+    fmt::Debug,
+    ptr::NonNull,
+    task::Waker,
+    time::{Duration, Instant},
+};
 
 use crate::queue::{TaskId, TaskQueue};
 
@@ -77,7 +84,9 @@ pub(crate) type Panic = Box<dyn Any + Send + 'static>;
 #[derive(Debug)]
 pub struct Executor {
     ptr: NonNull<Shared>,
-    config: ExecutorConfig,
+    max_interval: u32,
+    interval: Cell<u32>,
+    tick_budget: Option<Duration>,
 }
 
 /// Configuration for [`Executor`].
@@ -88,7 +97,7 @@ pub struct ExecutorConfig {
     /// This is dynamically resized to avoid blocking.
     pub local_queue_size: usize,
 
-    /// The maximum number of hot tasks to run in each tick.
+    /// The maximum number of task polls in each tick.
     pub max_interval: u32,
 
     /// A waker to be woken when a task is scheduled.
@@ -146,18 +155,35 @@ impl Executor {
     }
 
     /// Create a new executor with config.
-    pub fn with_config(mut config: ExecutorConfig) -> Self {
+    pub fn with_config(config: ExecutorConfig) -> Self {
         let ptr = Box::into_raw(Box::new(Shared {
-            waker: config.waker.take(),
+            waker: config.waker,
             sync: SegQueue::new(),
             pending: AtomicUsize::new(0),
             queue: SendWrapper::new(TaskQueue::new(config.local_queue_size)),
         }));
 
         Self {
-            config,
             ptr: unsafe { NonNull::new_unchecked(ptr) },
+            max_interval: config.max_interval,
+            interval: Cell::new(config.max_interval),
+            tick_budget: None,
         }
+    }
+
+    /// Target a duration for polling ready tasks in each [`tick`](Self::tick).
+    ///
+    /// Start with one poll and adjust subsequent ticks up to
+    /// [`max_interval`](ExecutorConfig::max_interval). A tick can exceed the
+    /// target because tasks are not preempted. A zero budget keeps the limit at
+    /// one poll. `None` restores the fixed limit.
+    pub fn set_tick_budget(&mut self, target: Option<Duration>) {
+        self.interval.set(if target.is_some() {
+            self.max_interval.min(1)
+        } else {
+            self.max_interval
+        });
+        self.tick_budget = target.filter(|t| self.max_interval > 1 && !t.is_zero());
     }
 
     /// Spawn a future onto the executor.
@@ -184,20 +210,62 @@ impl Executor {
         JoinHandle::new(task)
     }
 
-    /// Append cross-thread wakes to the ready queue and run at most
-    /// [`max_interval`] tasks in FIFO order.
+    /// Append cross-thread wakes to the ready queue and poll tasks in FIFO
+    /// order up to [`max_interval`] times. A [tick budget](Self::set_tick_budget)
+    /// can end the tick earlier.
     ///
     /// Return whether the ready queue is still nonempty after the tick.
     ///
     /// [`max_interval`]: ExecutorConfig::max_interval
     pub fn tick(&self) -> bool {
         let queue = self.queue();
-
         self.shared().drain_sync(queue);
 
-        for _ in 0..self.config.max_interval {
-            let Some((id, task)) = queue.pop_hot() else {
+        let limit = self.interval.get();
+        if let Some(target) = self.tick_budget {
+            if !queue.has_hot() {
                 return false;
+            }
+            self.run_adaptive(queue, limit, target);
+        } else if Self::run(queue, limit) < limit {
+            return false;
+        }
+
+        queue.has_hot()
+    }
+
+    fn run_adaptive(&self, queue: &TaskQueue, limit: u32, target: Duration) {
+        // A sudden increase in poll cost should not consume the entire
+        // previous interval. Amortize each clock read over a short batch.
+        const BATCH: u32 = 8;
+
+        let start = Instant::now();
+        let mut polls = 0;
+        let elapsed = loop {
+            let batch = (limit - polls).min(BATCH);
+            let ran = Self::run(queue, batch);
+            polls += ran;
+            let elapsed = start.elapsed();
+            if ran < batch || polls == limit || elapsed >= target {
+                break elapsed;
+            }
+        };
+
+        if elapsed > target && limit > 1 {
+            // Estimate how many polls fit, even if the queue emptied early.
+            let next = target.as_nanos() * u128::from(polls) / elapsed.as_nanos();
+            self.interval.set((next as u32).max(1));
+        } else if polls == limit && limit < self.max_interval && elapsed < target / 2 {
+            // Grow only when another batch of this size would also fit.
+            self.interval
+                .set(limit.saturating_mul(2).min(self.max_interval));
+        }
+    }
+
+    fn run(queue: &TaskQueue, limit: u32) -> u32 {
+        for polls in 0..limit {
+            let Some((id, task)) = queue.pop_hot() else {
+                return polls;
             };
 
             // SAFETY: Only the owning executor polls this task. Completed
@@ -214,7 +282,7 @@ impl Executor {
             }
         }
 
-        queue.has_hot()
+        limit
     }
 
     /// Check if there's still scheduled task that needs to be ran.
