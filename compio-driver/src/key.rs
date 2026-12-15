@@ -381,6 +381,10 @@ impl Debug for ErasedKey {
 }
 
 impl WeakKey {
+    pub(crate) fn is_alive(&self) -> bool {
+        self.inner.strong_count() != 0
+    }
+
     pub(crate) fn upgrade(&self) -> Option<ErasedKey> {
         Some(ErasedKey {
             inner: self.inner.upgrade()?,

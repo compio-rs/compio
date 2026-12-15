@@ -242,6 +242,7 @@ fn cancel_token() {
     let token2 = token.clone();
     let token3 = token.clone();
 
+    assert!(token.is_alive());
     assert!(driver.cancel_token(token));
     assert!(!driver.cancel_token(token2));
 
@@ -254,6 +255,7 @@ fn cancel_token() {
     };
 
     assert!(res.0.is_err());
+    assert!(!token3.is_alive());
     assert!(!driver.cancel_token(token3));
 }
 
