@@ -76,6 +76,26 @@ where
     pub fn negotiated_alpn(&self) -> Option<Cow<'_, [u8]>> {
         self.0.negotiated_alpn()
     }
+
+    /// expose the client TlsStream
+    #[cfg(feature = "rustls")]
+    pub fn get_ref_as_rustls_client(&self) -> Option<&futures_rustls::client::TlsStream<S>> {
+        if let TlsStreamInner::Rustls(futures_rustls::TlsStream::Client(tls_stream)) = &self.0 {
+            Some(tls_stream)
+        } else {
+            None
+        }
+    }
+
+    /// expose the server TlsStream
+    #[cfg(feature = "rustls")]
+    pub fn get_ref_as_rustls_server(&self) -> Option<&futures_rustls::server::TlsStream<S>> {
+        if let TlsStreamInner::Rustls(futures_rustls::TlsStream::Server(tls_stream)) = &self.0 {
+            Some(tls_stream)
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(feature = "native-tls")]
