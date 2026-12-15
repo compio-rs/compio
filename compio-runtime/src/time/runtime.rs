@@ -1,12 +1,13 @@
 use std::{
     collections::BTreeMap,
+    sync::Arc,
     task::{Context, Poll, Waker},
     time::Duration,
 };
 
 use compio_log::{debug, instrument};
 
-use super::{ClockHandle, Instant};
+use super::{Clock, Instant};
 use crate::ContextExt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -19,11 +20,11 @@ pub(crate) struct TimerKey {
 pub(crate) struct TimerRuntime {
     generation: u64,
     wheel: BTreeMap<TimerKey, Option<Waker>>,
-    clock: Option<ClockHandle>,
+    clock: Option<Arc<dyn Clock>>,
 }
 
 impl TimerRuntime {
-    pub fn new(clock: Option<ClockHandle>) -> Self {
+    pub fn new(clock: Option<Arc<dyn Clock>>) -> Self {
         Self {
             generation: 0,
             wheel: BTreeMap::default(),
@@ -33,7 +34,7 @@ impl TimerRuntime {
 
     pub fn now(&self) -> Instant {
         match &self.clock {
-            Some(clock) => Instant::from_std(clock.0.now()),
+            Some(clock) => Instant::from_std(clock.now()),
             None => Instant::from_std(std::time::Instant::now()),
         }
     }

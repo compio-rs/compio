@@ -32,8 +32,6 @@ pub mod fd;
 #[cfg(feature = "time")]
 pub mod time;
 
-#[cfg(feature = "time")]
-use std::sync::Arc;
 use std::{
     cell::RefCell,
     collections::HashSet,
@@ -42,6 +40,7 @@ use std::{
     io,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     rc::Rc,
+    sync::Arc,
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -49,8 +48,8 @@ use std::{
 use compio_buf::{BufResult, IntoInner};
 use compio_driver::{AsRawFd, DriverType, OpCode, Proactor, ProactorBuilder, RawFd, op::Asyncify};
 pub use compio_driver::{BufferPool, ErrorExt};
+pub use compio_executor::{Clock, JoinError, JoinHandle, ResumeUnwind, SpawnMeta, console};
 use compio_executor::{Executor, ExecutorConfig};
-pub use compio_executor::{JoinError, JoinHandle, ResumeUnwind, SpawnMeta, console};
 use compio_log::{debug, instrument};
 
 use crate::affinity::bind_to_cpu_set;
@@ -511,8 +510,6 @@ pub struct RuntimeBuilder {
     proactor_builder: ProactorBuilder,
     thread_affinity: HashSet<usize>,
     executor_config: ExecutorConfig,
-    #[cfg(feature = "time")]
-    clock: Option<time::ClockHandle>,
 }
 
 impl Default for RuntimeBuilder {
@@ -528,8 +525,6 @@ impl RuntimeBuilder {
             proactor_builder: ProactorBuilder::new(),
             thread_affinity: HashSet::new(),
             executor_config: ExecutorConfig::default(),
-            #[cfg(feature = "time")]
-            clock: None,
         }
     }
 
@@ -558,8 +553,8 @@ impl RuntimeBuilder {
     ///
     /// By default the poll limit is fixed. Setting a target starts the first
     /// tick at one poll. The scheduler then adjusts the limit up to
-    /// [`max_polls_per_tick`](Self::max_polls_per_tick) using the system
-    /// monotonic clock, independently of the runtime's timer clock.
+    /// [`max_polls_per_tick`](Self::max_polls_per_tick) using the runtime's
+    /// [clock](Self::clock).
     ///
     /// This is not a deadline. A slow task or a sudden change in workload can
     /// make a tick exceed `target`. A zero target limits ticks to one poll.
@@ -577,10 +572,13 @@ impl RuntimeBuilder {
         self
     }
 
-    /// Sets a custom [`Clock`](time::Clock) for the runtime's timers.
-    #[cfg(feature = "time")]
-    pub fn clock(&mut self, clock: Arc<dyn time::Clock>) -> &mut Self {
-        self.clock = Some(time::ClockHandle(clock));
+    /// Sets the [`Clock`] for adaptive scheduling and, with the `time` feature,
+    /// timers. Defaults to the system monotonic clock.
+    ///
+    /// If the clock is paused, ticks consume no measured time and the poll
+    /// limit can grow to [`max_polls_per_tick`](Self::max_polls_per_tick).
+    pub fn clock(&mut self, clock: Arc<dyn Clock>) -> &mut Self {
+        self.executor_config.clock = Some(clock);
         self
     }
 
@@ -590,8 +588,6 @@ impl RuntimeBuilder {
             proactor_builder,
             thread_affinity,
             executor_config,
-            #[cfg(feature = "time")]
-            clock,
         } = self;
 
         if !thread_affinity.is_empty() {
@@ -600,6 +596,7 @@ impl RuntimeBuilder {
         let driver = proactor_builder.build()?;
         let executor = Executor::with_config(ExecutorConfig {
             waker: Some(driver.waker()),
+            clock: executor_config.clock.clone(),
             ..*executor_config
         });
         Ok(Runtime {
@@ -609,7 +606,9 @@ impl RuntimeBuilder {
             }),
             driver: Rc::new(RefCell::new(driver)),
             #[cfg(feature = "time")]
-            timer_runtime: Rc::new(RefCell::new(TimerRuntime::new(clock.clone()))),
+            timer_runtime: Rc::new(RefCell::new(TimerRuntime::new(
+                executor_config.clock.clone(),
+            ))),
         })
     }
 }

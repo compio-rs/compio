@@ -129,6 +129,44 @@ fn test_final_self_wake_preserves_ready_order() {
 }
 
 #[test]
+fn test_clock_is_only_used_for_adaptive_ticks() {
+    use std::{
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    struct StepClock(Mutex<Instant>);
+
+    impl compio_executor::Clock for StepClock {
+        fn now(&self) -> Instant {
+            let mut now = self.0.lock().unwrap();
+            *now += Duration::from_secs(60);
+            *now
+        }
+    }
+
+    let start = Instant::now();
+    let clock = Arc::new(StepClock(Mutex::new(start)));
+    let mut exe = Executor::with_config(ExecutorConfig {
+        max_polls_per_tick: 3,
+        clock: Some(clock.clone()),
+        ..Default::default()
+    });
+    for _ in 0..6 {
+        exe.spawn(async {}).detach();
+    }
+
+    assert!(exe.tick());
+    assert_eq!(exe.num_alive_tasks(), 3);
+    assert_eq!(*clock.0.lock().unwrap(), start);
+
+    exe.set_target_tick_duration(Some(Duration::from_secs(1)));
+    assert!(exe.tick());
+    assert!(exe.tick());
+    assert!(!exe.tick());
+}
+
+#[test]
 fn test_cancel_before_poll_returns_canceled() {
     setup_log();
 

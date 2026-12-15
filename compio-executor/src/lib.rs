@@ -14,8 +14,9 @@
 use std::{
     any::Any,
     cell::Cell,
-    fmt::Debug,
+    fmt::{self, Debug},
     ptr::NonNull,
+    sync::Arc,
     task::Waker,
     time::{Duration, Instant},
 };
@@ -73,6 +74,18 @@ cfg_select! {
 pub(crate) type PanicResult<T> = Result<T, Panic>;
 pub(crate) type Panic = Box<dyn Any + Send + 'static>;
 
+/// A source of monotonic time for adaptive scheduling and runtime timers.
+pub trait Clock: Send + Sync + 'static {
+    /// Returns the current instant. Successive readings must not go backwards.
+    fn now(&self) -> Instant;
+}
+
+impl Debug for dyn Clock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Clock").finish_non_exhaustive()
+    }
+}
+
 /// A single-threaded executor with support for cross-thread wakes.
 ///
 /// Same-thread wakes ([`Waker::wake`]) enqueue tasks directly. Cross-thread
@@ -87,6 +100,7 @@ pub struct Executor {
     max_polls_per_tick: u32,
     poll_limit: Cell<u32>,
     target_tick_duration: Option<Duration>,
+    clock: Option<Arc<dyn Clock>>,
 }
 
 /// Configuration for [`Executor`].
@@ -107,6 +121,12 @@ pub struct ExecutorConfig {
     /// not a deadline: a running task cannot be preempted.
     pub target_tick_duration: Option<Duration>,
 
+    /// Clock used to measure adaptive ticks. Defaults to [`Instant::now`].
+    ///
+    /// While a virtual clock is paused, full ticks are treated as cheap and
+    /// the poll limit can grow to [`max_polls_per_tick`](Self::max_polls_per_tick).
+    pub clock: Option<Arc<dyn Clock>>,
+
     /// A waker to be woken when a task is scheduled.
     ///
     /// This is useful for waking up drivers that switch to kernel state when
@@ -120,6 +140,7 @@ impl Default for ExecutorConfig {
             local_queue_size: 64,
             max_polls_per_tick: 61,
             target_tick_duration: None,
+            clock: None,
             waker: None,
         }
     }
@@ -176,6 +197,7 @@ impl Executor {
             max_polls_per_tick: config.max_polls_per_tick,
             poll_limit: Cell::default(),
             target_tick_duration: None,
+            clock: config.clock,
         };
         executor.set_target_tick_duration(config.target_tick_duration);
         executor
@@ -246,13 +268,15 @@ impl Executor {
         // cost can end the tick before we reach the previous poll limit.
         const BATCH: u32 = 8;
 
-        let start = Instant::now();
+        let clock = self.clock.as_deref();
+        let now = || clock.map_or_else(Instant::now, Clock::now);
+        let start = now();
         let mut polls = 0;
         let elapsed = loop {
             let batch = (limit - polls).min(BATCH);
             let ran = Self::run(queue, batch);
             polls += ran;
-            let elapsed = start.elapsed();
+            let elapsed = now().saturating_duration_since(start);
             if ran < batch || polls == limit || elapsed >= target {
                 break elapsed;
             }
