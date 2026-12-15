@@ -107,14 +107,18 @@ impl Driver {
         }
         if builder.single_issuer {
             io_uring_builder.setup_single_issuer();
-            if builder.defer_taskrun {
-                io_uring_builder.setup_defer_taskrun();
-            }
+        }
+        let defer_taskrun = builder.single_issuer && builder.defer_taskrun;
+        if defer_taskrun {
+            io_uring_builder.setup_defer_taskrun();
         }
         if builder.coop_taskrun {
             io_uring_builder.setup_coop_taskrun();
         }
-        if builder.taskrun_flag {
+        // A notified poll requests zero completions. The submitter needs
+        // SQ_TASKRUN to set GETEVENTS and run deferred completions in that
+        // case.
+        if builder.taskrun_flag || defer_taskrun {
             io_uring_builder.setup_taskrun_flag();
         }
         if let Some(cqsize) = builder.cqsize {
