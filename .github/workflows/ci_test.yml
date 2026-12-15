@@ -11,6 +11,7 @@ on:
       - '**/Cargo.toml'
       - 'rust-toolchain.toml'
       - '.github/workflows/ci_test.yml'
+      - '.github/actions/test/**'
   pull_request:
     branches:
       - master
@@ -19,6 +20,7 @@ on:
       - '**/Cargo.toml'
       - 'rust-toolchain.toml'
       - '.github/workflows/ci_test.yml'
+      - '.github/actions/test/**'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
@@ -29,109 +31,43 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  canary:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: taiki-e/install-action@nextest
+      - run: cargo check --workspace --lib --all-features
+      - run: cargo nextest run --profile ci -p compio-driver -p compio-runtime -p compio-executor --features compio-runtime/time
+
   test:
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     runs-on: ${{ matrix.setup.os }}
-    env:
-      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain != 'nightly' && matrix.toolchain || '' }}
     strategy:
       fail-fast: false
       matrix:
-        toolchain: ['nightly', 'beta', 'stable']
+        toolchain: ['stable']
         setup:
           - os: 'ubuntu-24.04'
-          - os: 'ubuntu-24.04-arm'
-          - os: 'ubuntu-24.04'
-            features: 'sync'
-          - os: 'ubuntu-24.04'
-            features: 'compat-all'
-          # `io-compat-tokio` is not part of `all`.
-          - os: 'ubuntu-24.04'
-            features: 'io-compat-tokio,rustls'
           - os: 'ubuntu-24.04'
             features: 'polling,rustls,compat-all'
             no_default_features: true
-          - os: 'ubuntu-24.04'
-            features: 'polling' # fusion
-          - os: 'ubuntu-24.04'
-            features: 'io-uring-sqe128,io-uring-cqe32'
-          - os: 'ubuntu-24.04'
-            features: 'polling,rustls'
-            no_default_features: true
-          - os: 'ubuntu-24.04'
-            features: 'polling,native-tls,rustls'
-            no_default_features: true
-          - os: 'ubuntu-24.04'
-            features: 'native-tls,rustls,py-dynamic-openssl'
-          # Neither `console` nor `compat` is part of `all`, so they need a
-          # setup of their own to hold any test at all. The two go together:
-          # the compatibility layer instruments the future it executes, and
-          # only a build with both covers that.
-          - os: 'ubuntu-24.04'
-            features: 'console,compat-all'
           - os: 'windows-latest'
             target: 'x86_64-pc-windows-msvc'
-            features: 'console,compat-all'
-          - os: 'ubuntu-24.04'
-            target: 'x86_64-unknown-linux-musl'
-            features: 'native-tls-vendored,rustls,sync,polling'
-          - os: 'windows-latest'
-            target: 'x86_64-pc-windows-msvc'
-          - os: 'windows-latest'
-            target: 'x86_64-pc-windows-gnu'
-          - os: 'windows-latest'
-            target: 'i686-pc-windows-msvc'
-          - os: 'windows-latest'
-            target: 'x86_64-pc-windows-msvc'
-            features: 'iocp-global'
-          - os: 'windows-latest'
-            target: 'x86_64-pc-windows-msvc'
-            features: 'iocp-wait-packet'
-          - os: 'windows-latest'
-            target: 'x86_64-pc-windows-msvc'
-            features: 'windows-gro'
-          - os: 'windows-latest'
-            target: 'x86_64-pc-windows-msvc'
-            features: 'native-tls,rustls,py-dynamic-openssl,compat-all'
-          - os: 'windows-11-arm'
-            target: 'aarch64-pc-windows-msvc'
-          - os: 'macos-15'
-          - os: 'macos-15'
-            features: 'native-tls,rustls,py-dynamic-openssl,compat-all'
+        include:
+          - toolchain: 'beta'
+            setup:
+              os: 'ubuntu-24.04'
+              features: 'sync'
+          - toolchain: 'nightly'
+            setup:
+              os: 'ubuntu-24.04'
+              features: 'console,compat-all'
     steps:
       - uses: actions/checkout@v6
-      - name: Setup target
-        if: ${{ matrix.setup.target }}
-        run: rustup target install ${{ matrix.setup.target }}
-      - uses: taiki-e/install-action@nextest
-      - name: Install musl
-        if: ${{ endsWith(matrix.setup.target, 'musl') }}
-        shell: bash
-        run: |
-          sudo apt-get -y install musl-dev musl-tools
-      - name: Test on ${{ matrix.setup.os }} ${{ matrix.toolchain }} ${{ matrix.setup.target }}
-        shell: bash
-        run: |
-          set -ex
-
-          ARGS=("--features" "all")
-
-          # Add feature "nightly" if toolchain is nightly
-          if [[ "${{ matrix.toolchain }}" == "nightly" ]]; then
-              ARGS+=("--features" "nightly")
-          fi
-          # Add features if features is not empty
-          if [[ -n "${{ matrix.setup.features }}" ]]; then
-              ARGS+=("--features" "${{ matrix.setup.features }}")
-          fi
-          # Add no-default-features if no_default_features is true
-          if [[ -n "${{ matrix.setup.no_default_features }}" ]]; then
-              ARGS+=("--no-default-features")
-          fi
-          # Specify target if target is not empty
-          if [[ -n "${{ matrix.setup.target }}" ]]; then
-              ARGS+=("--target" "${{ matrix.setup.target }}")
-          fi
-
-          cargo nextest run --profile ci "${ARGS[@]}"
-
-          cargo test --workspace --doc "${ARGS[@]}"
+      - uses: ./.github/actions/test
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          target: ${{ matrix.setup.target }}
+          features: ${{ matrix.setup.features }}
+          no-default-features: ${{ matrix.setup.no_default_features }}

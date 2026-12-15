@@ -1,28 +1,7 @@
 name: Check iOS
 
 on:
-  merge_group:
-    types: [checks_requested]
-  push:
-    branches:
-      - master
-    paths:
-      - '**/*.rs'
-      - '**/Cargo.toml'
-      - 'rust-toolchain.toml'
-      - '.github/workflows/ci_check_ios.yml'
-  pull_request:
-    branches:
-      - master
-    paths:
-      - '**/*.rs'
-      - '**/Cargo.toml'
-      - 'rust-toolchain.toml'
-      - '.github/workflows/ci_check_ios.yml'
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: true
+  workflow_call:
 
 jobs:
   check_ios:

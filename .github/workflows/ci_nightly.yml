@@ -1,0 +1,136 @@
+name: Nightly CI
+
+on:
+  schedule:
+    - cron: '17 0 * * *' # 08:17 Beijing time
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  nightly:
+    runs-on: ${{ matrix.setup.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ['nightly', 'beta', 'stable']
+        setup:
+          - os: 'ubuntu-24.04'
+          - os: 'ubuntu-24.04-arm'
+          - os: 'ubuntu-24.04'
+            features: 'sync'
+          - os: 'ubuntu-24.04'
+            features: 'compat-all'
+          # `io-compat-tokio` is not part of `all`.
+          - os: 'ubuntu-24.04'
+            features: 'io-compat-tokio,rustls'
+          - os: 'ubuntu-24.04'
+            features: 'polling,rustls,compat-all'
+            no_default_features: true
+          - os: 'ubuntu-24.04'
+            features: 'polling' # fusion
+          - os: 'ubuntu-24.04'
+            features: 'io-uring-sqe128,io-uring-cqe32'
+          - os: 'ubuntu-24.04'
+            features: 'polling,rustls'
+            no_default_features: true
+          - os: 'ubuntu-24.04'
+            features: 'smallvec,memmap2'
+          - os: 'ubuntu-24.04'
+            features: 'native-tls,rustls,py-dynamic-openssl'
+          # Neither `console` nor `compat` is part of `all`. Test them together
+          # so the compatibility layer instruments the future it executes.
+          - os: 'ubuntu-24.04'
+            features: 'console,compat-all'
+          - os: 'windows-latest'
+            target: 'x86_64-pc-windows-msvc'
+            features: 'console,compat-all'
+          - os: 'ubuntu-24.04'
+            target: 'x86_64-unknown-linux-musl'
+            features: 'native-tls-vendored,rustls,sync,polling'
+          - os: 'windows-latest'
+            target: 'x86_64-pc-windows-msvc'
+          - os: 'windows-latest'
+            target: 'x86_64-pc-windows-msvc'
+            features: 'sync'
+          - os: 'windows-latest'
+            target: 'x86_64-pc-windows-gnu'
+          - os: 'windows-latest'
+            target: 'i686-pc-windows-msvc'
+          - os: 'windows-latest'
+            target: 'x86_64-pc-windows-msvc'
+            features: 'iocp-global'
+          - os: 'windows-latest'
+            target: 'x86_64-pc-windows-msvc'
+            features: 'iocp-wait-packet'
+          - os: 'windows-latest'
+            target: 'x86_64-pc-windows-msvc'
+            features: 'windows-gro'
+          - os: 'windows-latest'
+            target: 'x86_64-pc-windows-msvc'
+            features: 'native-tls,rustls,py-dynamic-openssl,compat-all'
+          - os: 'windows-11-arm'
+            target: 'aarch64-pc-windows-msvc'
+          - os: 'macos-15'
+          - os: 'macos-15'
+            features: 'sync'
+          - os: 'macos-15'
+            features: 'native-tls,rustls,py-dynamic-openssl,compat-all'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/test
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          target: ${{ matrix.setup.target }}
+          features: ${{ matrix.setup.features }}
+          no-default-features: ${{ matrix.setup.no_default_features }}
+
+  minimal:
+    runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo build -p compio --lib --no-default-features
+      - run: cargo build -p compio --lib --no-default-features --features runtime,polling
+
+  miri:
+    uses: ./.github/workflows/ci_test_miri.yml
+
+  executor:
+    uses: ./.github/workflows/ci_test_executor.yml
+
+  asan:
+    uses: ./.github/workflows/ci_test_asan.yml
+
+  macos:
+    uses: ./.github/workflows/ci_check.yml
+
+  macos_minimal:
+    uses: ./.github/workflows/ci_check_minimal.yml
+
+  ios:
+    uses: ./.github/workflows/ci_check_ios.yml
+
+  notify:
+    needs: [nightly, minimal, miri, executor, asan, macos, macos_minimal, ios]
+    # A hosted runner can fail to pick up a job without the workflow being cancelled.
+    if: ${{ !cancelled() && (failure() || contains(needs.*.result, 'cancelled')) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions/notify-telegram
+      - uses: ./.github/actions/notify-telegram
+        with:
+          bot-token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}

@@ -1,17 +1,9 @@
 name: TestExecutor
 
 on:
+  workflow_call:
   merge_group:
     types: [checks_requested]
-  push:
-    branches:
-      - master
-    paths:
-      - 'compio-executor/**/*.rs'
-      - 'compio-executor/Cargo.toml'
-      - 'Cargo.toml'
-      - 'rust-toolchain.toml'
-      - '.github/workflows/ci_test_executor.yml'
   pull_request:
     branches:
       - master
@@ -23,7 +15,7 @@ on:
       - '.github/workflows/ci_test_executor.yml'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  group: TestExecutor-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
@@ -42,7 +34,7 @@ jobs:
             target: 'x86_64-pc-windows-msvc'
           - os: 'windows-latest'
             target: 'x86_64-pc-windows-gnu'
-          - os: 'macos-15'
+        include: ${{ fromJSON(github.event_name == 'schedule' && '[{"setup":{"os":"macos-15"}}]' || '[]') }}
     runs-on: ${{ matrix.setup.os }}
     steps:
       - uses: actions/checkout@v6

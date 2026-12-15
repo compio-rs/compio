@@ -1,19 +1,9 @@
 name: TestMiri
 
 on:
+  workflow_call:
   merge_group:
     types: [checks_requested]
-  push:
-    branches:
-      - master
-    paths:
-      - 'compio-buf/**/*.rs'
-      - 'compio-buf/Cargo.toml'
-      - 'compio-io/**/*.rs'
-      - 'compio-io/Cargo.toml'
-      - 'Cargo.toml'
-      - 'rust-toolchain.toml'
-      - '.github/workflows/ci_test_miri.yml'
   pull_request:
     branches:
       - master
@@ -27,7 +17,7 @@ on:
       - '.github/workflows/ci_test_miri.yml'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  group: TestMiri-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
