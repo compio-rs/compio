@@ -237,10 +237,17 @@ impl<B: IoBufMut> Buffer<B> {
 
 impl<B: IoBuf> Debug for Buffer<B> {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt.debug_struct("Buffer")
-            .field("capacity", &"...") // `buf_capacity()` requires `&mut self`
-            .field("init", &self.buf().buf_len())
-            .field("progress", &self.inner().begin())
-            .finish()
+        match &self.0 {
+            Some(inner) => fmt
+                .debug_struct("Buffer")
+                .field("capacity", &"...") // `buf_capacity()` requires `&mut self`
+                .field("init", &inner.as_inner().buf_len())
+                .field("progress", &inner.begin())
+                .finish(),
+            None => fmt
+                .debug_struct("Buffer")
+                .field("state", &"in flight")
+                .finish(),
+        }
     }
 }
