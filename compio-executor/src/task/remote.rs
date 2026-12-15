@@ -3,7 +3,7 @@ use std::{
     mem::MaybeUninit,
     ptr::NonNull,
     sync::atomic::Ordering,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 
 use compio_log::{instrument, trace};
@@ -69,81 +69,61 @@ impl<'a> Remote<'a> {
     }
 
     pub unsafe fn poll<T>(&self, cx: &mut Context<'_>) -> Poll<Option<PanicResult<T>>> {
-        let mut state = self.state();
-
-        loop {
-            trace!(?state);
-
-            debug_assert!(state.has_result() || state.is_cancelled() || !state.is_completed());
-
-            // The task is completed, take the result
-            if state.has_result() {
-                trace!("Has result");
-                self.header().state.set_has_result::<Strong, false>();
-
-                let mut res = MaybeUninit::<PanicResult<T>>::uninit();
-                let target = NonNull::from_mut(&mut res).cast();
-                unsafe { (self.header().vtable.take_result)(self.ptr, target) };
-
-                break Poll::Ready(Some(unsafe { res.assume_init() }));
-            } else if state.is_cancelled() {
-                trace!("Task cancelled");
-                // The task is cancelled without result, return None
-                break Poll::Ready(None);
-            }
-
-            state = self.header().state.start_setting_waker();
-
-            if state.has_result() {
-                // It's waiting for us to stop. Finish setting waker here.
-                debug_assert!(state.is_completed());
-                state = self.header().state.finish_setting_waker::<false>();
-
-                continue;
-            } else if state.is_cancelled() {
-                // The task was cancelled after last check
-                self.header().state.finish_setting_waker::<false>();
-
-                break Poll::Ready(None);
-            } else if state.has_waker()
-                && self
-                    .header()
-                    .waker
-                    .with(|waker| cx.waker().will_wake(unsafe { (&*waker).assume_init_ref() }))
-            {
-                // Waker is already up-to-date, leave it in place.
-                self.header().state.finish_setting_waker::<true>();
-                break Poll::Pending;
-            }
-
-            self.header().waker.with_mut(|ptr| {
-                crate::panic_guard!();
-
-                // SAFETY: We're in SETTING_WAKER state, Executor will not
-                // access the waker until we're finished.
-                let waker = unsafe { &mut *ptr };
-
-                if state.has_waker() {
-                    unsafe { waker.assume_init_drop() };
-                }
-
-                // We're in the critical section, executor will wait for us to
-                // finish
-                waker.write(cx.waker().clone());
-            });
-
-            self.header().state.finish_setting_waker::<true>();
-
-            break Poll::Pending;
+        let header = self.header();
+        let mut state = header.state.load::<Strong>();
+        if !state.is_completed() && !state.is_cancelled() {
+            state = self.register(cx.waker());
         }
+
+        trace!(?state);
+        debug_assert!(state.has_result() || state.is_cancelled() || !state.is_completed());
+
+        if state.has_result() {
+            header.state.set_has_result::<Strong, false>();
+
+            let mut res = MaybeUninit::<PanicResult<T>>::uninit();
+            let target = NonNull::from_mut(&mut res).cast();
+            // SAFETY: This join handle is the sole consumer of the published
+            // result, and the caller guarantees that its output type is T.
+            unsafe { (header.vtable.take_result)(self.ptr, target) };
+            // SAFETY: `take_result` initialized the result above.
+            Poll::Ready(Some(unsafe { res.assume_init() }))
+        } else if state.is_cancelled() {
+            Poll::Ready(None)
+        } else {
+            Poll::Pending
+        }
+    }
+
+    fn register(&self, waker: &Waker) -> Snapshot {
+        let header = self.header();
+        let state = header.state.start_setting_waker();
+        if state.is_completed() || state.is_cancelled() {
+            // The executor may already be waking the previous waker. Leave
+            // it untouched, but preserve it if teardown deferred its drop.
+            return header.state.finish_setting_waker(state.has_waker());
+        }
+
+        header.waker.with_mut(|ptr| {
+            crate::panic_guard!();
+
+            // SAFETY: We entered SETTING_WAKER before completion, so the
+            // executor cannot access the slot until we finish registration.
+            let slot = unsafe { &mut *ptr };
+            if state.has_waker() {
+                // SAFETY: HAS_WAKER means the slot is initialized.
+                unsafe { slot.assume_init_mut() }.clone_from(waker);
+            } else {
+                slot.write(waker.clone());
+            }
+        });
+
+        // Completion skips the wake during SETTING_WAKER. The same atomic
+        // operation that publishes the waker must check for that completion.
+        header.state.finish_setting_waker(true)
     }
 
     fn header(&self) -> &Header {
         unsafe { self.ptr.as_ref() }
-    }
-
-    fn state(&self) -> Snapshot {
-        trace!("Load state");
-        self.header().state.load::<Strong>()
     }
 }

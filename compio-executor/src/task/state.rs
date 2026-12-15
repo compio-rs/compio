@@ -145,10 +145,10 @@ impl State {
         Snapshot(self.0.fetch_and(!NOT_SETTING_WAKER, Strong::ACQ_REL))
     }
 
-    pub(crate) fn finish_setting_waker<const SUCCESS: bool>(&self) -> Snapshot {
-        trace!(SUCCESS, "finish_setting_waker");
+    pub(crate) fn finish_setting_waker(&self, has_waker: bool) -> Snapshot {
+        trace!(has_waker, "finish_setting_waker");
 
-        let flag = if SUCCESS {
+        let flag = if has_waker {
             NOT_SETTING_WAKER | HAS_WAKER
         } else {
             NOT_SETTING_WAKER
