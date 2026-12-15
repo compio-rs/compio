@@ -198,14 +198,11 @@ async fn zero_rtt() {
     join!(
         async {
             for _ in 0..2 {
-                let conn = endpoint
-                    .wait_incoming()
-                    .await
-                    .unwrap()
-                    .accept()
-                    .unwrap()
-                    .into_0rtt()
-                    .unwrap();
+                let mut connecting = endpoint.wait_incoming().await.unwrap().accept().unwrap();
+                // The ClientHello can span multiple packets. Wait for the
+                // client's stream limits before opening a 0.5-RTT stream.
+                connecting.handshake_data().await.unwrap();
+                let conn = connecting.into_0rtt().unwrap();
                 join!(
                     async {
                         while let Ok(mut recv) = conn.accept_uni().await {
