@@ -3,14 +3,7 @@ name: Check (Minimal Versions)
 on:
   merge_group:
     types: [checks_requested]
-  push:
-    branches:
-      - master
-    paths:
-      - '**/Cargo.toml'
-      - '**/*.rs'
-      - 'rust-toolchain.toml'
-      - '.github/workflows/ci_check_minimal.yml'
+  workflow_call:
   pull_request:
     branches:
       - master
@@ -21,7 +14,7 @@ on:
       - '.github/workflows/ci_check_minimal.yml'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  group: check-minimal-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
@@ -33,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["macos-latest"]' || '["ubuntu-24.04","windows-latest"]') }}
     steps:
       - uses: actions/checkout@v6
       - uses: taiki-e/install-action@cargo-no-dev-deps

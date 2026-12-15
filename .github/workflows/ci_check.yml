@@ -3,14 +3,7 @@ name: Check
 on:
   merge_group:
     types: [checks_requested]
-  push:
-    branches:
-      - master
-    paths:
-      - '**/Cargo.toml'
-      - '**/*.rs'
-      - 'rust-toolchain.toml'
-      - '.github/workflows/ci_check.yml'
+  workflow_call:
   pull_request:
     branches:
       - master
@@ -21,7 +14,7 @@ on:
       - '.github/workflows/ci_check.yml'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  group: check-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
@@ -33,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["macos-latest"]' || '["ubuntu-24.04","windows-latest"]') }}
     steps:
       - uses: actions/checkout@v6
       - name: Check clippy
@@ -45,6 +38,7 @@ jobs:
           cargo doc --workspace --all-features --no-deps
 
   check_stub:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6

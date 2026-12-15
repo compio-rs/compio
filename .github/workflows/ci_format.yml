@@ -3,15 +3,6 @@ name: Check Code Format
 on:
   merge_group:
     types: [checks_requested]
-  push:
-    branches:
-      - master
-    paths:
-      - 'rust-toolchain.toml'
-      - 'rustfmt.toml'
-      - '**/Cargo.toml'
-      - '**/*.rs'
-      - '.github/workflows/ci_format.yml'
   pull_request:
     branches:
       - master

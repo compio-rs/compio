@@ -1,0 +1,58 @@
+name: Test Compio
+description: Run workspace tests and doctests, or the ASan test profile.
+inputs:
+  toolchain:
+    description: Rust channel (nightly uses the repository toolchain)
+    required: true
+  target:
+    description: Rust target triple, if different from the host default
+  features:
+    description: Additional Cargo features
+  no-default-features:
+    description: Disable Cargo default features
+    default: 'false'
+  asan:
+    description: Run the ASan profile with an instrumented standard library instead of the regular suite
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - uses: taiki-e/install-action@nextest
+    - name: Install musl
+      if: endsWith(inputs.target, 'musl')
+      shell: bash
+      run: sudo apt-get -y install musl-dev musl-tools
+    - name: Test with Rust ${{ inputs.toolchain }} ${{ inputs.target }}
+      shell: bash
+      env:
+        TOOLCHAIN: ${{ inputs.toolchain }}
+        TARGET: ${{ inputs.target }}
+        FEATURES: ${{ inputs.features }}
+        NO_DEFAULT_FEATURES: ${{ inputs.no-default-features }}
+        ASAN: ${{ inputs.asan }}
+      run: |
+        args=(--features all)
+        if [[ "$TOOLCHAIN" == nightly ]]; then
+          args+=(--features nightly)
+        else
+          export RUSTUP_TOOLCHAIN="$TOOLCHAIN"
+        fi
+        if [[ -n "$TARGET" ]]; then
+          rustup target add "$TARGET"
+          args+=(--target "$TARGET")
+        fi
+        if [[ -n "$FEATURES" ]]; then
+          args+=(--features "$FEATURES")
+        fi
+        if [[ "$NO_DEFAULT_FEATURES" == true ]]; then
+          args+=(--no-default-features)
+        fi
+
+        if [[ "$ASAN" == true ]]; then
+          rustup component add rust-src
+          RUSTFLAGS=-Zsanitizer=address cargo nextest run --profile asan -Zbuild-std "${args[@]}"
+        else
+          cargo nextest run --profile ci "${args[@]}"
+          cargo test --workspace --doc "${args[@]}"
+        fi

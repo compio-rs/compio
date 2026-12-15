@@ -1,0 +1,30 @@
+name: Notify Telegram
+description: Send a failure alert with the commit and workflow run link.
+inputs:
+  bot-token:
+    description: Telegram bot token
+    required: true
+  chat-id:
+    description: Telegram destination chat ID
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Send Telegram message
+      shell: bash
+      env:
+        TELEGRAM_BOT_TOKEN: ${{ inputs.bot-token }}
+        TELEGRAM_CHAT_ID: ${{ inputs.chat-id }}
+      run: |
+        if [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" ]]; then
+          echo "::warning::Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID to enable nightly alerts."
+          exit 0
+        fi
+
+        url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+        curl --fail --silent --show-error --max-time 30 \
+          --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" \
+          --data-urlencode "text=Nightly CI failed at ${GITHUB_SHA:0:12}: $url" \
+          "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" |
+          jq -e '.ok == true' > /dev/null
