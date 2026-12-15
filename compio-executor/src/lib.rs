@@ -66,17 +66,11 @@ cfg_select! {
 pub(crate) type PanicResult<T> = Result<T, Panic>;
 pub(crate) type Panic = Box<dyn Any + Send + 'static>;
 
-/// A dual-queue executor optimized for singlethreaded usecase, with support for
-/// multithreaded wakes.
+/// A single-threaded executor with support for cross-thread wakes.
 ///
-/// Same-thread wakes ([`Waker::wake`]) will schedule tasks within the queue
-/// directly; cross-thread wakes will send task id's to a channel, and
-/// piggybacked to singlethreaded wakes or ticks. This ensures maximum
-/// performance for singlethreaded scenario at the trade-off of worse tail
-/// latency for multithreaded wake-ups.
-///
-/// Optionally, all [`Waker`]s generated from this executor can contain an extra
-/// data, parameterized as `E`.
+/// Same-thread wakes ([`Waker::wake`]) enqueue tasks directly. Cross-thread
+/// wakes send task IDs to a separate queue that is drained at the start of
+/// each tick and on same-thread wakes.
 ///
 /// [`Waker`]: std::task::Waker
 /// [`Waker::wake`]: std::task::Waker::wake
@@ -89,8 +83,7 @@ pub struct Executor {
 /// Configuration for [`Executor`].
 #[derive(Debug, Clone)]
 pub struct ExecutorConfig {
-    /// The size of the local queues, which hold tasks for same-thread
-    /// execution.
+    /// The initial capacity of the local task queue.
     ///
     /// This is dynamically resized to avoid blocking.
     pub local_queue_size: usize,
@@ -184,20 +177,17 @@ impl Executor {
     pub fn spawn_at<F: Future + 'static>(&self, fut: F, meta: SpawnMeta) -> JoinHandle<F::Output> {
         let shared = self.shared();
         let tracker = shared.queue.tracker();
-        // SAFETY: Executor cannot be sent to ther thread
+        // SAFETY: The executor cannot be sent to another thread.
         let queue = unsafe { shared.queue.get_unchecked() };
         let task = queue.insert(self.ptr, tracker, fut, meta);
 
         JoinHandle::new(task)
     }
 
-    /// Retrieve all sync tasks, schedule those to the tail of `hot` queue
-    /// and run at most [`max_interval`] tasks.
+    /// Append cross-thread wakes to the ready queue and run at most
+    /// [`max_interval`] tasks in FIFO order.
     ///
-    /// Running start with `hot` tasks, then `cold` ones. Finished tasks will
-    /// be pushed back to tail of `cold` queue.
-    ///
-    /// Return whether there are still hot tasks after the tick.
+    /// Return whether the ready queue is still nonempty after the tick.
     ///
     /// [`max_interval`]: ExecutorConfig::max_interval
     pub fn tick(&self) -> bool {
@@ -206,22 +196,17 @@ impl Executor {
         self.shared().drain_sync(queue);
 
         for _ in 0..self.config.max_interval {
-            let Some(id) = queue.hot_head() else {
+            let Some((id, task)) = queue.pop_hot() else {
                 return false;
             };
 
-            queue.make_cold(id);
-
-            let task = queue.take(id).expect("Task was not reset back");
             // SAFETY: Only the owning executor polls this task. Completed
             // tasks are removed from the queue before they can be run again.
             let res = unsafe { task.run() };
 
             if res.is_ready() {
-                // SAFETY: We're removing it soon, so drop will only be called
-                // once. The shared pointer is kept valid until
-                // the Executor is dropped,
-                // to avoid use-after-free issues with concurrent wakers.
+                // SAFETY: The owning executor removes this task after its
+                // final poll and never calls `Task::drop` on it again.
                 unsafe { task.drop() };
                 queue.remove(id);
             } else {

@@ -12,7 +12,7 @@ use slotmap::SlotMap;
 
 use crate::UnsafeCell;
 
-/// A single-threaded dual queue (hot and cold) for scheduling tasks.
+/// Owns all live tasks. Only runnable tasks are linked into the FIFO.
 pub struct TaskQueue {
     inner: UnsafeCell<Inner>,
 }
@@ -26,8 +26,8 @@ impl Debug for TaskQueue {
             self.with_inner(|inner| {
                 f.debug_struct("TaskQueue")
                     .field("map", &inner.map)
-                    .field("hot", &inner.hot)
-                    .field("cold", &inner.cold)
+                    .field("head", &inner.head)
+                    .field("tail", &inner.tail)
                     .finish()
             })
         }
@@ -37,12 +37,6 @@ impl Debug for TaskQueue {
 #[derive(Debug)]
 struct Inner {
     map: SlotMap<TaskId, Item>,
-    hot: List,
-    cold: List,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct List {
     head: Option<TaskId>,
     tail: Option<TaskId>,
 }
@@ -54,10 +48,6 @@ struct Item {
     task: Option<Task>,
     is_hot: bool,
 }
-
-type QueueMarker = bool;
-const HOT: QueueMarker = true;
-const COLD: QueueMarker = false;
 
 impl TaskQueue {
     pub fn new(size: usize) -> Self {
@@ -79,8 +69,8 @@ impl TaskQueue {
         loop {
             let tasks: Vec<Task> = unsafe {
                 self.with_inner(|inner| {
-                    inner.hot = List::default();
-                    inner.cold = List::default();
+                    inner.head = None;
+                    inner.tail = None;
                     inner.map.drain().filter_map(|(_, i)| i.task).collect()
                 })
             };
@@ -100,21 +90,30 @@ impl TaskQueue {
     }
 
     pub fn has_hot(&self) -> bool {
-        self.hot_head().is_some()
+        unsafe { self.with_inner(|inner| inner.head.is_some()) }
     }
 
-    /// Number of tasks in the queue, hot and cold.
+    /// Number of tasks, including those waiting to be woken.
     pub fn len(&self) -> usize {
         unsafe { self.with_inner(|inner| inner.map.len()) }
     }
 
-    pub fn take(&self, key: TaskId) -> Option<Task> {
+    /// Unlink before polling so the task can immediately wake itself again.
+    pub fn pop_hot(&self) -> Option<(TaskId, Task)> {
         unsafe {
             self.with_inner(|inner| {
-                inner
-                    .map
-                    .get_mut(key)
-                    .map(|item| item.task.take().expect("Task has already been taken"))
+                let key = inner.head?;
+                let item = &mut inner.map[key];
+                debug_assert!(item.is_hot && item.prev.is_none());
+                let task = item.task.take().expect("Task has already been taken");
+                item.is_hot = false;
+                inner.head = item.next.take();
+                if let Some(next) = inner.head {
+                    inner.map[next].prev = None;
+                } else {
+                    inner.tail = None;
+                }
+                Some((key, task))
             })
         }
     }
@@ -146,10 +145,10 @@ impl TaskQueue {
                         prev: None,
                         next: None,
                         task: Some(ptr),
-                        is_hot: true,
+                        is_hot: false,
                     }
                 });
-                inner.link_tail::<HOT>(key);
+                inner.make_hot(key);
                 ret.take().expect("Task was not initialized")
             })
         }
@@ -159,26 +158,27 @@ impl TaskQueue {
         unsafe { self.with_inner(|inner| inner.make_hot(key)) }
     }
 
-    pub fn make_cold(&self, key: TaskId) {
-        unsafe { self.with_inner(|inner| inner.make_cold(key)) }
-    }
-
-    pub fn hot_head(&self) -> Option<TaskId> {
-        unsafe { self.with_inner(|inner| inner.hot.head) }
-    }
-
-    pub fn remove(&self, key: TaskId) -> Option<Task> {
+    pub fn remove(&self, key: TaskId) {
         unsafe {
             self.with_inner(|inner| {
-                let is_hot = inner.map.get(key)?.is_hot;
-
-                if is_hot {
-                    inner.unlink::<HOT>(key);
-                } else {
-                    inner.unlink::<COLD>(key);
+                let Some(item) = inner.map.remove(key) else {
+                    return;
                 };
+                debug_assert!(item.task.is_none());
 
-                inner.map.remove(key)?.task
+                // A task can wake itself even during its final poll.
+                if item.is_hot {
+                    if let Some(prev) = item.prev {
+                        inner.map[prev].next = item.next;
+                    } else {
+                        inner.head = item.next;
+                    }
+                    if let Some(next) = item.next {
+                        inner.map[next].prev = item.prev;
+                    } else {
+                        inner.tail = item.prev;
+                    }
+                }
             })
         }
     }
@@ -198,82 +198,27 @@ impl Inner {
     fn new(size: usize) -> Self {
         Self {
             map: SlotMap::with_capacity_and_key(size),
-            hot: List::default(),
-            cold: List::default(),
-        }
-    }
-
-    /// Link a task to the end of a queue
-    fn link_tail<const HOT: QueueMarker>(&mut self, key: TaskId) {
-        let list = if HOT { &mut self.hot } else { &mut self.cold };
-        let old_tail = list.tail;
-
-        list.tail = Some(key);
-        if list.head.is_none() {
-            list.head = Some(key);
-        }
-
-        let item = self.map.get_mut(key).expect("item exists");
-        item.prev = old_tail;
-        item.next = None;
-        item.is_hot = HOT;
-
-        if let Some(tail_key) = old_tail
-            && let Some(tail_item) = self.map.get_mut(tail_key)
-        {
-            tail_item.next = Some(key);
-        }
-    }
-
-    fn unlink<const HOT: QueueMarker>(&mut self, key: TaskId) {
-        let list = if HOT { &mut self.hot } else { &mut self.cold };
-
-        let (prev, next) = {
-            let item = self.map.get(key).expect("item exists");
-            debug_assert_eq!(item.is_hot, HOT);
-            (item.prev, item.next)
-        };
-
-        if list.head == Some(key) {
-            list.head = next;
-        }
-        if list.tail == Some(key) {
-            list.tail = prev;
-        }
-
-        if let Some(prev_key) = prev
-            && let Some(prev_item) = self.map.get_mut(prev_key)
-        {
-            prev_item.next = next;
-        }
-        if let Some(next_key) = next
-            && let Some(next_item) = self.map.get_mut(next_key)
-        {
-            next_item.prev = prev;
+            head: None,
+            tail: None,
         }
     }
 
     fn make_hot(&mut self, key: TaskId) {
-        let Some(item) = self.map.get(key) else {
+        let Some(item) = self.map.get_mut(key) else {
+            // A remote wake may arrive after the task has finished.
             return;
         };
-
         if item.is_hot {
             return;
         }
 
-        self.unlink::<COLD>(key);
-        self.link_tail::<HOT>(key);
-    }
-
-    fn make_cold(&mut self, key: TaskId) {
-        let Some(item) = self.map.get(key) else {
-            return;
-        };
-
-        debug_assert!(item.is_hot);
-
-        self.unlink::<HOT>(key);
-        self.link_tail::<COLD>(key);
+        item.is_hot = true;
+        item.prev = self.tail;
+        if let Some(tail) = self.tail {
+            self.map[tail].next = Some(key);
+        } else {
+            self.head = Some(key);
+        }
+        self.tail = Some(key);
     }
 }
