@@ -429,6 +429,14 @@ impl Runtime {
         self.driver.borrow_mut().buffer_pool()
     }
 
+    /// Enable a disabled io-uring instance after registering resources and
+    /// before calling [`block_on`](Self::block_on).
+    ///
+    /// See [`ProactorBuilder::r_disabled`] and [`Proactor::enable_rings`].
+    pub fn enable_rings(&self) -> io::Result<()> {
+        self.driver.borrow_mut().enable_rings()
+    }
+
     /// Register file descriptors for fixed-file operations.
     ///
     /// This is only supported on io-uring driver, and will return an

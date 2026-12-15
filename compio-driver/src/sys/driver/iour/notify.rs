@@ -1,4 +1,4 @@
-use rustix::event::{EventfdFlags, eventfd};
+use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
 
 use super::*;
 use crate::sys::driver::AwakeFlag;
@@ -16,6 +16,19 @@ impl Notifier {
         Ok(Self {
             notify: Arc::new(Notify::new(fd)),
         })
+    }
+
+    /// IOPOLL rings cannot arm `PollAdd` on the eventfd.
+    pub fn wait(&self, timeout: Option<Duration>) -> io::Result<()> {
+        let timeout = timeout
+            .map(Timespec::try_from)
+            .transpose()
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        let mut fds = [PollFd::new(self, PollFlags::IN)];
+        if poll(&mut fds, timeout.as_ref())? == 0 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
     }
 
     pub fn clear(&self) -> io::Result<()> {
