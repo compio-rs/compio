@@ -45,7 +45,9 @@ async fn create_tls_acceptor() -> Result<TlsAcceptor, Box<dyn std::error::Error>
 
     let cert_chain = vec![cert_der];
 
-    let config = ServerConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(cert_chain, key_der)?;
 

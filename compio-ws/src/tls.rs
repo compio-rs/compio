@@ -1,7 +1,5 @@
 //! TLS support for WebSocket connections (native-tls and rustls).
 
-#![allow(deprecated)] // FIXME: `builder()` is deprecated in `rustls`.
-
 use compio_driver::AsFd;
 use compio_net::{SocketWithState, TcpStream};
 use compio_runtime::fd::PollFd;
@@ -33,9 +31,22 @@ mod encryption {
 
         use compio_tls::{
             TlsConnector,
-            rustls::{ClientConfig, RootCertStore},
+            rustls::{self, ClientConfig, RootCertStore, crypto::CryptoProvider},
         };
         use tungstenite::Error;
+
+        fn client_builder()
+        -> Result<rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>, Error> {
+            static AWS_LC: std::sync::LazyLock<Arc<CryptoProvider>> = std::sync::LazyLock::new(
+                || Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            );
+            let provider = CryptoProvider::get_default()
+                .cloned()
+                .unwrap_or_else(|| AWS_LC.clone());
+            Ok(ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(tungstenite::error::TlsError::from)?)
+        }
 
         fn config_with_certs() -> Result<Arc<ClientConfig>, Error> {
             #[allow(unused_mut)]
@@ -73,7 +84,7 @@ mod encryption {
             }
 
             Ok(Arc::new(
-                ClientConfig::builder()
+                client_builder()?
                     .with_root_certificates(root_store)
                     .with_no_client_auth(),
             ))
@@ -85,7 +96,7 @@ mod encryption {
 
             // Use platform's native certificate verification
             // This provides better security and enterprise integration
-            let config_result = ClientConfig::builder()
+            let config_result = client_builder()?
                 .with_platform_verifier()
                 .map_err(tungstenite::error::TlsError::from)?;
             Ok(Arc::new(config_result.with_no_client_auth()))
