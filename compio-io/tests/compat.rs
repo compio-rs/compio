@@ -215,3 +215,39 @@ fn async_compat_flush_drains_trailing_write_after_auto_flush() {
         assert_eq!(stream.get_ref().flushes, 2);
     })
 }
+
+#[test]
+fn sync_stream_debug_while_read_in_flight() {
+    use std::{
+        future::pending,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use compio_buf::{BufResult, IoBufMut};
+    use compio_io::AsyncRead;
+
+    #[derive(Debug)]
+    struct PendingReader;
+
+    impl AsyncRead for PendingReader {
+        async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+            pending::<()>().await;
+            BufResult(Ok(0), buf)
+        }
+    }
+
+    let mut stream = SyncStream::new(PendingReader);
+    {
+        let mut fill = pin!(stream.fill_read_buf());
+        assert!(matches!(
+            fill.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ));
+    }
+
+    // Simulate a timed-out read: dropping the future leaves the read buffer
+    // lent to the in-flight IO operation. Formatting must not panic.
+    let debug = format!("{stream:?}");
+    assert!(debug.contains("in flight"), "{debug}");
+}
