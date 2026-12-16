@@ -54,7 +54,7 @@ impl<'a> Local<'a> {
         // Piggyback any pending cross-thread wakes. The fast-path guard inside
         // avoids touching the sync queue at all when none are pending, which
         // is the common case for single-threaded workloads.
-        shared.drain_sync(queue);
+        shared.drain_sync(|id| queue.make_hot(id));
 
         trace!(id = ?self.header().id, "Scheduling self");
 
