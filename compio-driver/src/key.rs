@@ -62,12 +62,21 @@ impl<C: ?Sized> RawOp<C> {
     }
 }
 
-#[cfg(windows)]
-impl<C: crate::Carry + ?Sized> RawOp<C> {
+impl<C: Carry + ?Sized> RawOp<C> {
+    /// Complete the op and wake up the future if a waker is set.
+    pub(crate) fn set_result(&mut self, res: io::Result<usize>) {
+        // SAFETY: The driver delivers the result to the op that produced it.
+        unsafe { Carry::set_result(&mut self.carrier, &res, &self.extra) };
+        if let PushEntry::Pending(Some(w)) = mem::replace(&mut self.result, PushEntry::Ready(res)) {
+            w.wake();
+        }
+    }
+
     /// Call [`OpCode::operate`] and assume that it is not an overlapped op,
     /// which means it never returns [`Poll::Pending`].
     ///
     /// [`Poll::Pending`]: std::task::Poll::Pending
+    #[cfg(windows)]
     pub fn operate_blocking(&mut self) -> io::Result<usize> {
         use std::{panic::AssertUnwindSafe, task::Poll};
 
@@ -298,20 +307,6 @@ impl ErasedKey {
     /// Whether the key is uniquely owned.
     pub(crate) fn is_unique(&self) -> bool {
         ThinCell::count(&self.inner) == 1
-    }
-
-    /// Complete the op and wake up the future if a waker is set.
-    pub(crate) fn set_result(&self, res: io::Result<usize>) {
-        let mut this = self.borrow();
-        {
-            let RawOp { extra, carrier, .. } = &mut *this;
-            unsafe { crate::sys::Carry::set_result(carrier, &res, extra) };
-        }
-        if let PushEntry::Pending(Some(w)) =
-            std::mem::replace(&mut this.result, PushEntry::Ready(res))
-        {
-            w.wake();
-        }
     }
 
     /// Swap the inner [`Extra`] with the provided one, returning the previous

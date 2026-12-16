@@ -382,9 +382,11 @@ impl Driver {
                     }
                 }
                 _ => {
+                    // SAFETY: Submission retains the key until its terminal
+                    // CQE.
+                    let key = unsafe { BorrowedKey::from_raw(user_data as _) };
                     let flags = entry.flags();
                     if more(flags) {
-                        let key = unsafe { BorrowedKey::from_raw(user_data as _) };
                         let mut key = key.borrow();
                         let mut extra: crate::sys::Extra = IourExtra::new().into();
                         extra.set_flags(flags);
@@ -398,12 +400,7 @@ impl Driver {
                             key.wake_by_ref();
                         }
                     } else {
-                        let entry = create_entry(entry);
-                        let owned = Self::remove_in_flight(&mut self.in_flight, &entry.key, mode);
-                        match mode {
-                            CompletionMode::Poll => entry.notify(),
-                            CompletionMode::Drop => Self::release_on_drop(entry, owned),
-                        }
+                        Self::complete(&mut self.in_flight, key.upgrade(), &entry, mode);
                     }
                 }
             }
@@ -467,19 +464,11 @@ impl Driver {
         }
     }
 
-    fn push_raw(&mut self, entry: SEntry) -> io::Result<()> {
-        if self.push_entry(&entry)? {
-            // If the CQEs are consumed here, we should make the driver aware of
-            // it. We should not mask `awake` here, otherwise the driver may
-            // wait for the next event indefinitely.
-            //
-            // Anyway it is not a hot path, so we can afford an extra `write`
-            // syscall here.
-            if self.poll_entries() {
-                self.notifier.waker().wake();
-            }
+    fn poll_after_flush(&mut self) {
+        // Wake the next poll if we consumed its completions while making room.
+        if self.poll_entries() {
+            self.notifier.waker().wake();
         }
-        Ok(())
     }
 
     pub fn push(&mut self, key: ErasedKey) -> Poll<io::Result<usize>> {
@@ -487,24 +476,28 @@ impl Driver {
         self.check_enabled()?;
         let user_data = key.as_raw();
         let iopoll = self.inner.params().is_setup_iopoll();
-        let pushed = {
-            let mut op = key.borrow();
-            let (extra, carrier) = op.extra_and_carrier_mut();
-            carrier.push_into(extra, user_data as _, iopoll, &mut self.inner.submission())
-        };
-        match pushed {
-            Pushed::Done => {}
-            // Not a hot path: submit to make room, then push again. On
-            // error the key drops here instead of leaking.
-            Pushed::Full(entry) => self.push_raw(entry)?,
+        let mut op = key.borrow();
+        let (extra, carrier) = op.extra_and_carrier_mut();
+        let pushed = carrier.push_into(extra, user_data as _, iopoll, &mut self.inner.submission());
+        let flushed = match pushed {
+            Pushed::Done => false,
+            Pushed::Full(entry) => self.push_entry(&entry)?,
             Pushed::Blocking => {
+                drop(op);
                 self.push_blocking(key);
                 return Poll::Pending;
             }
-        }
+        };
         let slot = self.in_flight.insert(user_data);
-        key.borrow().extra_mut().as_iour_mut().set_in_flight(slot);
+        op.extra_mut().as_iour_mut().set_in_flight(slot);
+        drop(op);
         key.into_raw();
+
+        // SQPOLL may already have completed this op, so register it before
+        // reaping.
+        if flushed {
+            self.poll_after_flush();
+        }
         Poll::Pending
     }
 
@@ -559,13 +552,14 @@ impl Driver {
 
         if self.flags.contains(DriverFlags::NEED_PUSH_NOTIFIER) {
             #[allow(clippy::useless_conversion)]
-            self.push_raw(
-                PollAdd::new(Fd(self.notifier.as_raw_fd()), libc::POLLIN as _)
-                    .multi(true)
-                    .build()
-                    .user_data(Self::NOTIFY)
-                    .into(),
-            )?;
+            let entry = PollAdd::new(Fd(self.notifier.as_raw_fd()), libc::POLLIN as _)
+                .multi(true)
+                .build()
+                .user_data(Self::NOTIFY)
+                .into();
+            if self.push_entry(&entry)? {
+                self.poll_after_flush();
+            }
             self.flags.remove(DriverFlags::NEED_PUSH_NOTIFIER);
         }
 
@@ -619,33 +613,32 @@ impl Driver {
         key.borrow().carrier.pop_multishot()
     }
 
-    /// Take an op out of the `in_flight` map. The slot lives in the op's
-    /// extra, and is only set while the op is in flight.
-    ///
-    /// Returns whether the driver still owned the leaked key reference.
-    fn remove_in_flight(
+    /// Retire the in-flight slot before delivering the terminal CQE.
+    fn complete(
         in_flight: &mut SlotMap<DefaultKey, usize>,
-        key: &ErasedKey,
+        key: ErasedKey,
+        entry: &CEntry,
         mode: CompletionMode,
-    ) -> bool {
-        let Some(slot) = key.borrow().extra_mut().as_iour_mut().take_in_flight() else {
-            return false;
-        };
-        let removed = in_flight.remove(slot);
-        debug_assert!(
-            mode == CompletionMode::Drop || removed == Some(key.as_raw()),
-            "in-flight slot does not point at the completing key"
-        );
-        removed.is_some()
-    }
-
-    /// Release a terminal completion during shutdown, without waking anything.
-    fn release_on_drop(entry: Entry, owned: bool) {
-        let key = entry.into_key();
-        if owned {
-            drop(key);
-        } else {
+    ) {
+        let mut op = key.borrow();
+        let extra = op.extra_mut();
+        let removed = extra
+            .as_iour_mut()
+            .take_in_flight()
+            .and_then(|slot| in_flight.remove(slot));
+        if mode == CompletionMode::Poll {
+            debug_assert_eq!(
+                removed,
+                Some(key.as_raw()),
+                "in-flight slot does not point at the completing key"
+            );
+            extra.set_flags(entry.flags());
+            #[cfg(feature = "io-uring-cqe32")]
+            extra.set_big_cqe(*entry.big_cqe());
+            op.set_result(create_result(entry.result()));
+        } else if removed.is_none() {
             warn!("terminal CQE for an op not in flight; leaking its key");
+            drop(op);
             let _ = key.into_raw();
         }
     }
@@ -752,18 +745,6 @@ pub(super) fn can_submit(iopoll: bool, code: u8) -> bool {
         return false;
     }
     is_op_supported(code)
-}
-
-fn create_entry(cq_entry: CEntry) -> Entry {
-    let result = cq_entry.result();
-    let result = create_result(result);
-    let key = unsafe { ErasedKey::from_raw(cq_entry.user_data() as _) };
-    let mut entry = Entry::new(key, result);
-    entry.set_flags(cq_entry.flags());
-    #[cfg(feature = "io-uring-cqe32")]
-    entry.set_big_cqe(*cq_entry.big_cqe());
-
-    entry
 }
 
 fn create_result(result: i32) -> io::Result<usize> {
