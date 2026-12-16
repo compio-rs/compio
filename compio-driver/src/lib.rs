@@ -266,7 +266,7 @@ impl Proactor {
         match self.driver.push(key.clone().erase()) {
             Poll::Pending => PushEntry::Pending(key),
             Poll::Ready(res) => {
-                key.set_result(res);
+                key.borrow().set_result(res);
                 PushEntry::Ready(key.take_result())
             }
         }
@@ -485,19 +485,11 @@ impl AsRawFd for Proactor {
     }
 }
 
-/// An completed entry returned from kernel.
-///
-/// This represents the ownership of [`Key`] passed into the kernel is given
-/// back from it to the driver.
+/// A completed operation returning ownership of its key to the driver.
 #[derive(Debug)]
 pub(crate) struct Entry {
     key: ErasedKey,
     result: io::Result<usize>,
-
-    #[cfg(io_uring)]
-    flags: u32,
-    #[cfg(all(io_uring, feature = "io-uring-cqe32"))]
-    big_cqe: [u64; 2],
 }
 
 unsafe impl Send for Entry {}
@@ -505,20 +497,7 @@ unsafe impl Sync for Entry {}
 
 impl Entry {
     pub(crate) fn new(key: ErasedKey, result: io::Result<usize>) -> Self {
-        #[cfg(not(io_uring))]
-        {
-            Self { key, result }
-        }
-        #[cfg(io_uring)]
-        {
-            Self {
-                key,
-                result,
-                flags: 0,
-                #[cfg(feature = "io-uring-cqe32")]
-                big_cqe: [0; 2],
-            }
-        }
+        Self { key, result }
     }
 
     #[allow(dead_code)]
@@ -531,31 +510,18 @@ impl Entry {
         self.key
     }
 
-    #[cfg(io_uring)]
-    pub fn flags(&self) -> u32 {
-        self.flags
-    }
-
-    #[cfg(io_uring)]
-    pub(crate) fn set_flags(&mut self, flags: u32) {
-        self.flags = flags;
-    }
-
-    #[cfg(all(io_uring, feature = "io-uring-cqe32"))]
-    pub(crate) fn set_big_cqe(&mut self, big_cqe: [u64; 2]) {
-        self.big_cqe = big_cqe;
-    }
-
     pub fn notify(self) {
+        let mut op = self.key.borrow();
+        // Blocking fallbacks have no CQE. Clear any metadata from a reused
+        // Extra.
         #[cfg(io_uring)]
         {
-            let mut op = self.key.borrow();
             let extra = op.extra_mut();
-            extra.set_flags(self.flags());
+            extra.set_flags(0);
             #[cfg(feature = "io-uring-cqe32")]
-            extra.set_big_cqe(self.big_cqe);
+            extra.set_big_cqe([0; 2]);
         }
-        self.key.set_result(self.result);
+        op.set_result(self.result);
     }
 }
 
