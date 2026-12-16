@@ -130,23 +130,22 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    /// Drain all pending cross-thread wakes into the local hot `queue`.
-    ///
-    /// Skips the expensive [`ArrayQueue::pop`] entirely when nothing has been
-    /// pushed, using a single relaxed-ish load of [`Shared::pending`] instead
-    /// of crossbeam's `SeqCst` empty check.
+    /// Drain cross-thread wakes, skipping the `SeqCst` empty check in
+    /// [`ArrayQueue::pop`] when no wakes are pending.
     #[inline]
-    pub(crate) fn drain_sync(&self, queue: &TaskQueue) {
+    fn drain_sync(&self, mut consume: impl FnMut(TaskId)) {
         if self.pending.load(Ordering::Acquire) == 0 {
             return;
         }
 
-        let mut drained: usize = 0;
+        let mut drained = 0;
         while let Some(id) = self.sync.pop() {
-            queue.make_hot(id);
+            consume(id);
             drained += 1;
         }
 
+        // Producers reserve before pushing. Even when clearing the executor,
+        // subtract only the wakes we actually popped.
         if drained != 0 {
             self.pending.fetch_sub(drained, Ordering::Release);
         }
@@ -209,8 +208,7 @@ impl Executor {
     /// [`max_interval`]: ExecutorConfig::max_interval
     pub fn tick(&self) -> bool {
         let queue = self.queue();
-
-        self.shared().drain_sync(queue);
+        self.shared().drain_sync(|id| queue.make_hot(id));
 
         for _ in 0..self.config.max_interval {
             let Some(id) = queue.hot_head() else {
@@ -255,7 +253,7 @@ impl Executor {
         instrument!(compio_log::Level::TRACE, "Executor::drop");
         trace!("Dropping Executor");
 
-        while self.shared().sync.pop().is_some() {}
+        self.shared().drain_sync(|_| {});
         unsafe { self.queue().clear() };
     }
 
