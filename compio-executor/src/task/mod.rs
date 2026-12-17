@@ -433,23 +433,13 @@ impl Drop for Task {
 
         debug_assert!(state.is_completed() | state.is_cancelled());
         debug_assert!(!state.is_setting_waker());
+        debug_assert!(!state.has_waker());
 
         // If the result is still present, drop it now
         // This happens when JoinHandle was dropped/detached without taking the
         // result
         if state.has_result() {
             unsafe { (header.vtable.drop_future)(self.0, true) };
-        }
-
-        // If the waker is still present, drop it now
-        // This happens when the Task is dropped when JoinHandle was setting
-        // waker remotely.
-        if state.has_waker() {
-            trace!("Dropping waker");
-
-            header
-                .waker
-                .with_mut(|ptr| unsafe { drop_in_place(ptr.cast::<Waker>()) });
         }
 
         trace!("Task deallocated");

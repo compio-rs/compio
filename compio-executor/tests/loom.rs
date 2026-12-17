@@ -172,6 +172,49 @@ fn test_no_lost_cross_thread_wake() {
 }
 
 #[test]
+fn test_clear_while_replacing_join_waker() {
+    use std::{cell::Cell, rc::Rc, sync::Arc, task::Wake};
+
+    struct Waiter(Waker);
+
+    impl Wake for Waiter {
+        fn wake(self: Arc<Self>) {
+            self.0.wake_by_ref();
+        }
+    }
+
+    loom::model(|| {
+        let exe = Executor::new();
+        let task_waker = Rc::new(Cell::new(None));
+        let mut handle = exe.spawn({
+            let task_waker = task_waker.clone();
+            poll_fn(move |cx| {
+                task_waker.set(Some(cx.waker().clone()));
+                Poll::<()>::Pending
+            })
+        });
+        exe.tick();
+
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut handle).poll(&mut cx).is_pending());
+
+        // The replacement points back to the task. Waiting for the final
+        // task reference to drop it would leave both alive forever.
+        let waiter = Arc::new(Waiter(task_waker.take().unwrap()));
+        let weak = Arc::downgrade(&waiter);
+        let joiner = thread::spawn(move || {
+            let waker = Waker::from(waiter);
+            let _ = Pin::new(&mut handle).poll(&mut Context::from_waker(&waker));
+            handle
+        });
+
+        exe.clear();
+        drop(joiner.join().unwrap());
+        assert!(weak.upgrade().is_none(), "task retained its join waker");
+    });
+}
+
+#[test]
 fn test_join_while_complete() {
     for repoll in [false, true] {
         loom::model(move || {
