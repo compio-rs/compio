@@ -836,8 +836,18 @@ struct RecvMsgMultiFallback<S: AsFd> {
 
 impl<S: AsFd> RecvMsgMultiFallback<S> {
     pub fn new(fd: S, pool: &BufferPool, control_len: usize, flags: RecvFlags) -> io::Result<Self> {
+        // The kernel advances `msg_controllen` by `CMSG_SPACE`, including
+        // padding that it does not write. Zero-initialize the allocation, but
+        // keep the vector length at zero so `advance_to` can set the actual
+        // control length once the operation completes.
+        let mut control = vec![0u8; control_len];
+        control.clear();
         Ok(Self {
-            op: RecvMsgManaged::new(fd, pool, 0, Vec::with_capacity(control_len), flags)?,
+            // With buffer selection, kernels before 6.0 treat a zero length as
+            // a zero-byte receive, which discards UDP datagrams. Use a length
+            // larger than any buffer pool entry (while fitting the kernel's
+            // `int`), and let buffer selection clamp it to the selected buffer.
+            op: RecvMsgManaged::new(fd, pool, i32::MAX as usize, control, flags)?,
             len: 0,
         })
     }
