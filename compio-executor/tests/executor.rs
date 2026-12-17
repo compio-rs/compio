@@ -239,6 +239,52 @@ fn test_join_result_resume_unwind() {
 }
 
 #[test]
+fn test_replaced_waker_can_reenter_executor() {
+    use std::{sync::Arc, task::Wake};
+
+    struct OnDrop(fn(&Executor));
+
+    impl Wake for OnDrop {
+        fn wake(self: Arc<Self>) {
+            unreachable!("the old waker was replaced");
+        }
+    }
+
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            EXE.with(self.0);
+        }
+    }
+
+    let replace = |on_drop| {
+        let mut handle = pin!(spawn(std::future::ready(114514)));
+        let old = Waker::from(Arc::new(OnDrop(on_drop)));
+        assert!(
+            handle
+                .as_mut()
+                .poll(&mut Context::from_waker(&old))
+                .is_pending()
+        );
+        drop(old);
+
+        handle
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+    };
+
+    assert!(matches!(
+        replace(Executor::clear),
+        Poll::Ready(Err(JoinError::Cancelled))
+    ));
+    assert!(matches!(
+        replace(|exe| {
+            exe.tick();
+        }),
+        Poll::Ready(Ok(114514))
+    ));
+}
+
+#[test]
 fn test_clear_with_join_handle_in_task() {
     setup_log();
 

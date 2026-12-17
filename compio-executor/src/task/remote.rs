@@ -111,9 +111,8 @@ impl<'a> Remote<'a> {
         let header = self.header();
         let state = header.state.start_setting_waker();
         if state.is_completed() || state.is_cancelled() {
-            // The executor may already be waking the previous waker. Leave
-            // it untouched, but preserve it if teardown deferred its drop.
-            return header.state.finish_setting_waker(state.has_waker());
+            // The executor may already be waking the previous waker.
+            return self.finish_register(state.has_waker());
         }
 
         header.waker.with_mut(|ptr| {
@@ -130,9 +129,26 @@ impl<'a> Remote<'a> {
             }
         });
 
+        self.finish_register(true)
+    }
+
+    fn finish_register(&self, has_waker: bool) -> Snapshot {
+        let header = self.header();
         // Completion skips the wake during SETTING_WAKER. The same atomic
         // operation that publishes the waker must check for that completion.
-        header.state.finish_setting_waker(true)
+        let state = header.state.finish_setting_waker(has_waker);
+        if has_waker && state.is_cancelled() {
+            crate::panic_guard!();
+            header.state.set_has_waker::<Strong, false>();
+            // SAFETY: Only executor teardown can cancel while the handle is
+            // being polled. It saw SETTING_WAKER and left us the initialized
+            // slot. The waker itself may hold the last other task reference.
+            let waker = header
+                .waker
+                .with_mut(|ptr| unsafe { (*ptr).assume_init_read() });
+            drop(waker);
+        }
+        state
     }
 
     fn header(&self) -> &Header {
