@@ -67,7 +67,8 @@ pub trait Framer<B: IoBufMut> {
 
 /// A simple extractor that frames data by its length.
 ///
-/// It uses 8 bytes to represent the length of the data at the beginning.
+/// By default, a 4-byte big-endian length field precedes the payload.
+/// [`Framer::enclose`] panics if the payload length does not fit in the field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LengthDelimited {
     length_field_len: usize,
@@ -101,12 +102,11 @@ impl LengthDelimited {
     ///
     /// # Panics
     ///
-    /// This will panic if `len_field_len` is too long (8 bytes is the maximum
-    /// allowed for now).
+    /// Panics if `len_field_len` is outside `1..=8`.
     pub fn set_length_field_len(mut self, len_field_len: usize) -> Self {
         assert!(
-            len_field_len <= Self::MAX_LFL,
-            "Length field cannot take over 8 bytes"
+            (1..=Self::MAX_LFL).contains(&len_field_len),
+            "Length field must be between 1 and 8 bytes"
         );
         self.length_field_len = len_field_len;
         self
@@ -134,6 +134,10 @@ impl<B: IoBufMut> Framer<B> for LengthDelimited {
 
         let slice = buf.as_mut_slice();
         let lfl = self.length_field_len;
+        assert!(
+            lfl >= size_of::<usize>() || len < 1 << (8 * lfl),
+            "Payload length does not fit in the length field"
+        );
 
         // Write the length at the beginning
         let len = len as u64;
@@ -146,12 +150,12 @@ impl<B: IoBufMut> Framer<B> for LengthDelimited {
     }
 
     fn extract(&mut self, buf: &Slice<B>) -> io::Result<Option<Frame>> {
-        if buf.len() < self.length_field_len {
+        let lfl = self.length_field_len;
+        if buf.len() < lfl {
             return Ok(None);
         }
 
         let buf = buf.as_init();
-        let lfl = self.length_field_len;
         let mut len_bytes = [0; Self::MAX_LFL];
 
         let len = if self.length_field_is_big_endian {
@@ -160,13 +164,18 @@ impl<B: IoBufMut> Framer<B> for LengthDelimited {
         } else {
             len_bytes[..lfl].copy_from_slice(&buf[..lfl]);
             u64::from_le_bytes(len_bytes)
-        } as usize;
+        };
+        let len = usize::try_from(len).map_err(|_| io::ErrorKind::InvalidData)?;
+        let frame_len = lfl
+            .checked_add(len)
+            .filter(|&len| len <= isize::MAX as usize)
+            .ok_or(io::ErrorKind::InvalidData)?;
 
-        if buf.len() < self.length_field_len + len {
+        if buf.len() < frame_len {
             return Ok(None);
         }
 
-        Ok(Some(Frame::new(self.length_field_len, len, 0)))
+        Ok(Some(Frame::new(lfl, len, 0)))
     }
 }
 
