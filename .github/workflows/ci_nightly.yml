@@ -119,18 +119,3 @@ jobs:
 
   ios:
     uses: ./.github/workflows/ci_check_ios.yml
-
-  notify:
-    needs: [nightly, minimal, miri, executor, asan, macos, macos_minimal, ios]
-    # A hosted runner can fail to pick up a job without the workflow being cancelled.
-    if: ${{ !cancelled() && (failure() || contains(needs.*.result, 'cancelled')) }}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-          sparse-checkout: .github/actions/notify-telegram
-      - uses: ./.github/actions/notify-telegram
-        with:
-          bot-token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}
