@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/compio-rs/compio/compare/compio-macros-v0.2.2...compio-macros-v0.3.0) - 2026-12-17
+
+### Other
+
+- *(executor,runtime)* [**breaking**] adapt task polling to a target tick duration ([#1199](https://github.com/compio-rs/compio/pull/1199))
+
 ## 0.2.2 - 2026-09-27
 
 ### Added

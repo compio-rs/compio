@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0-beta.3](https://github.com/compio-rs/compio/compare/compio-driver-v0.13.0-beta.2...compio-driver-v0.13.0-beta.3) - 2026-12-17
+
+### Added
+
+- *(driver/iour)* expose the remaining io-uring setup flags ([#1198](https://github.com/compio-rs/compio/pull/1198))
+- *(driver)* unbounded asyncify
+- *(ws,quic,tls)* [**breaking**] remove deprecated ring ([#1185](https://github.com/compio-rs/compio/pull/1185))
+
+### Changed
+
+- [**breaking**] blocking pool ([#1201](https://github.com/compio-rs/compio/pull/1201))
+
+### Fixed
+
+- *(driver)* forward polling completions in fused operations ([#1202](https://github.com/compio-rs/compio/pull/1202))
+- *(driver)* free buffer pool allocations when BufControl::new fails ([#1200](https://github.com/compio-rs/compio/pull/1200))
+- *(runtime)* prune expired cancellation registrations ([#1193](https://github.com/compio-rs/compio/pull/1193))
+- *(driver/iour)* run deferred completions during notified polls ([#1196](https://github.com/compio-rs/compio/pull/1196))
+
+### Other
+
+- *(driver,polling)* remove unnecessary allocation during poll ([#1209](https://github.com/compio-rs/compio/pull/1209))
+- *(driver/iour)* avoid redundant key borrows on submission and completion ([#1208](https://github.com/compio-rs/compio/pull/1208))
+- *(driver,iour)* build and push SQEs inside the monomorphized carrier ([#1156](https://github.com/compio-rs/compio/pull/1156))
+- *(driver/iour)* skip empty enters on notified polls ([#1197](https://github.com/compio-rs/compio/pull/1197))
+- *(deps)* update windows-sys requirement from 0.61.0 to 0.101.0 ([#1173](https://github.com/compio-rs/compio/pull/1173))
+
 ## 0.13.0-beta.2 - 2026-11-29
 
 ### Added
