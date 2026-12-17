@@ -17,6 +17,7 @@ use rustix::net::{AddressFamily, SendFlags, SocketAddrUnix, SocketFlags, SocketT
 pub struct OpDesc {
     code: u8,
     ioprio: u16,
+    len: u32,
 }
 
 impl From<u8> for OpDesc {
@@ -24,6 +25,7 @@ impl From<u8> for OpDesc {
         Self {
             code: value,
             ioprio: 0,
+            len: 0,
         }
     }
 }
@@ -33,6 +35,7 @@ impl From<(u8, u16)> for OpDesc {
         Self {
             code: value.0,
             ioprio: value.1,
+            len: 0,
         }
     }
 }
@@ -44,6 +47,7 @@ impl From<&Entry> for OpDesc {
             Self {
                 code: (*sqe).opcode,
                 ioprio: (*sqe).ioprio,
+                len: (*sqe).len,
             }
         }
     }
@@ -56,6 +60,7 @@ impl From<&Entry128> for OpDesc {
             Self {
                 code: (*sqe).opcode,
                 ioprio: (*sqe).ioprio,
+                len: (*sqe).len,
             }
         }
     }
@@ -80,7 +85,9 @@ pub fn is_op_supported(desc: impl Into<OpDesc>) -> bool {
         .unwrap_or_default();
     match desc.code {
         io_uring::opcode::Accept::CODE => op_supported && is_accept_ioprio_supported(desc.ioprio),
-        io_uring::opcode::Recv::CODE => op_supported && is_recv_ioprio_supported(desc.ioprio),
+        io_uring::opcode::Recv::CODE => {
+            op_supported && is_recv_ioprio_supported(desc.ioprio, desc.len)
+        }
         io_uring::opcode::RecvMsg::CODE => op_supported && is_recvmsg_ioprio_supported(desc.ioprio),
         _ => op_supported,
     }
@@ -95,11 +102,13 @@ fn is_accept_ioprio_supported(ioprio: u16) -> bool {
             None,
         )?;
         rustix::net::bind(&server, &SocketAddrUnix::new_unnamed())?;
+        rustix::net::listen(&server, 1)?;
         let addr = rustix::net::getsockname(&server)?;
 
         let mut ring = io_uring::IoUring::new(2)?;
         let mut accept_addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-        let mut accept_addrlen = 0;
+        let mut accept_addrlen =
+            std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
         let mut entry = io_uring::opcode::Accept::new(
             Fd(server.as_raw_fd()),
             &mut accept_addr as *mut _ as _,
@@ -155,8 +164,8 @@ fn is_accept_ioprio_supported(ioprio: u16) -> bool {
     res
 }
 
-fn is_recv_ioprio_supported(ioprio: u16) -> bool {
-    fn is_supported(ioprio: u16, pool: bool) -> io::Result<bool> {
+fn is_recv_ioprio_supported(ioprio: u16, len: u32) -> bool {
+    fn is_supported(ioprio: u16, pool: bool, len: u32) -> io::Result<bool> {
         let (server, client) = rustix::net::socketpair(
             AddressFamily::UNIX,
             SocketType::STREAM,
@@ -167,10 +176,11 @@ fn is_recv_ioprio_supported(ioprio: u16) -> bool {
         let mut ring = io_uring::IoUring::new(2)?;
 
         let mut buffer = [0u8; 1];
+        let len = if pool { len } else { buffer.len() as _ };
         let mut entry = io_uring::opcode::Recv::new(
             Fd(server.as_raw_fd()),
             buffer.as_mut_ptr(),
-            buffer.len() as _,
+            len,
         )
         .build();
         if pool {
@@ -193,23 +203,29 @@ fn is_recv_ioprio_supported(ioprio: u16) -> bool {
         Ok(res >= 0 || res == -libc::ENOBUFS)
     }
 
-    static PROBE: [(u16, LazyLock<bool>); 2] = [
-        (
-            IORING_RECVSEND_POLL_FIRST as u16,
-            LazyLock::new(|| {
-                is_supported(IORING_RECVSEND_POLL_FIRST as u16, false).unwrap_or_default()
-            }),
-        ),
-        (
-            IORING_RECV_MULTISHOT as u16,
-            LazyLock::new(|| is_supported(IORING_RECV_MULTISHOT as u16, true).unwrap_or_default()),
-        ),
-    ];
+    static POLL_FIRST: LazyLock<bool> = LazyLock::new(|| {
+        is_supported(IORING_RECVSEND_POLL_FIRST as u16, false, 1).unwrap_or_default()
+    });
+    // Multishot RECV exists since 6.0, but Linux 6.0 through 6.16 reject it
+    // with a nonzero length. Probe it with a zero length, which buffer
+    // selection treats as the whole provided buffer; the missing buffer ring
+    // makes the kernel return `-ENOBUFS` after validating the flags.
+    static MULTISHOT: LazyLock<bool> =
+        LazyLock::new(|| is_supported(IORING_RECV_MULTISHOT as u16, true, 0).unwrap_or_default());
+    // Multishot RECV with a per-invocation nonzero length cap is supported
+    // since 6.17.
+    static MULTISHOT_NONZERO_LEN: LazyLock<bool> = LazyLock::new(|| {
+        is_supported(IORING_RECV_MULTISHOT as u16, true, 1).unwrap_or_default()
+    });
 
     let mut res = true;
-    for (single_ioprio, probe) in &PROBE {
-        if (ioprio & single_ioprio) != 0 {
-            res &= **probe;
+    if (ioprio & IORING_RECVSEND_POLL_FIRST as u16) != 0 {
+        res &= *POLL_FIRST;
+    }
+    if (ioprio & IORING_RECV_MULTISHOT as u16) != 0 {
+        res &= *MULTISHOT;
+        if len != 0 {
+            res &= *MULTISHOT_NONZERO_LEN;
         }
     }
     res
@@ -315,7 +331,7 @@ pub(crate) fn set_poll_first(mut entry: Entry, flag: bool) -> Entry {
                 IORING_ACCEPT_POLL_FIRST
             }
             io_uring::opcode::Recv::CODE
-                if is_recv_ioprio_supported(IORING_RECVSEND_POLL_FIRST as u16) =>
+                if is_recv_ioprio_supported(IORING_RECVSEND_POLL_FIRST as u16, 0) =>
             {
                 IORING_RECVSEND_POLL_FIRST
             }
