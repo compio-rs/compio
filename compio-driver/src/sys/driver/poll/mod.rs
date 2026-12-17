@@ -124,11 +124,15 @@ impl FdQueue {
 /// Low-level driver of polling.
 pub(crate) struct Driver {
     events: Events,
-    notify: Arc<Notify>,
-    registry: HashMap<RawFd, FdQueue>,
+    state: PollState,
     pool: AsyncifyPool,
     completed_tx: Sender<Entry>,
     completed_rx: Receiver<Entry>,
+}
+
+struct PollState {
+    notify: Arc<Notify>,
+    registry: HashMap<RawFd, FdQueue>,
 }
 
 impl Driver {
@@ -147,8 +151,10 @@ impl Driver {
 
         Ok(Self {
             events,
-            notify,
-            registry: HashMap::new(),
+            state: PollState {
+                notify,
+                registry: HashMap::new(),
+            },
             pool: builder.create_or_get_thread_pool(),
             completed_tx,
             completed_rx,
@@ -162,21 +168,11 @@ impl Driver {
     pub(in crate::sys) fn default_extra(&self) -> PollExtra {
         PollExtra::new()
     }
+}
 
+impl PollState {
     fn poller(&self) -> &Poller {
         &self.notify.poll
-    }
-
-    fn with_events<F, R>(&mut self, f: F) -> R
-    where
-        F: FnOnce(&mut Self, &mut Events) -> R,
-    {
-        let mut events = std::mem::take(&mut self.events);
-        let res = f(self, &mut events);
-        // Clear the notification state to avoid empty loops.
-        self.notify.set_awake();
-        self.events = events;
-        res
     }
 
     fn try_get_queue(&mut self, fd: RawFd) -> Option<&mut FdQueue> {
@@ -264,7 +260,9 @@ impl Driver {
         self.remove_one(&key, fd)
             .map_or(None, |_| Some(Entry::new_cancelled(key)))
     }
+}
 
+impl Driver {
     pub fn attach(&mut self, _fd: RawFd) -> io::Result<()> {
         Ok(())
     }
@@ -276,7 +274,7 @@ impl Driver {
             Some(OpType::Fd(fds)) => {
                 let mut pushed = false;
                 for fd in fds {
-                    let entry = self.cancel_one(key.clone(), fd);
+                    let entry = self.state.cancel_one(key.clone(), fd);
                     if !pushed && let Some(entry) = entry {
                         _ = self.completed_tx.send(entry);
                         pushed = true;
@@ -302,12 +300,12 @@ impl Driver {
                     .set_args(args.clone());
                 for arg in args.iter().copied() {
                     // SAFETY: fd is from the OpCode.
-                    let res = unsafe { self.submit(key.clone(), arg) };
+                    let res = unsafe { self.state.submit(key.clone(), arg) };
                     // if submission fails, remove all previously submitted fds.
                     if let Err(e) = res {
                         args.into_iter().for_each(|arg| {
                             // we don't care about renew errors
-                            let _ = self.remove_one(&key, arg.fd);
+                            let _ = self.state.remove_one(&key, arg.fd);
                         });
                         return Poll::Ready(Err(e));
                     }
@@ -390,7 +388,7 @@ impl Driver {
     }
 
     pub fn flush(&mut self) -> bool {
-        self.notify.reset()
+        self.state.notify.reset()
     }
 
     fn poll_completed(&mut self) -> bool {
@@ -401,7 +399,9 @@ impl Driver {
         }
         ret
     }
+}
 
+impl PollState {
     #[allow(clippy::blocks_in_conditions)]
     fn poll_one(&mut self, event: Event, fd: RawFd) -> io::Result<()> {
         let queue = self.get_queue(fd);
@@ -439,20 +439,22 @@ impl Driver {
         let fd = unsafe { BorrowedFd::borrow_raw(fd) };
         self.renew(fd, renew_event)
     }
+}
 
+impl Driver {
     pub fn poll(&mut self, mut timeout: Option<Duration>) -> io::Result<()> {
         instrument!(compio_log::Level::TRACE, "poll", ?timeout);
         let timeout_is_some = timeout.is_some();
         let has_completed = !self.completed_rx.is_empty();
-        let need_wait = !self.notify.reset();
+        let need_wait = !self.state.notify.reset();
         if !need_wait || has_completed {
             timeout = Some(Duration::ZERO);
         }
         // We need to poll the poller first to make sure it handles the internal
         // notify event (if any).
         self.events.clear();
-        self.notify.poll.wait(&mut self.events, timeout)?;
-        self.notify.set_awake();
+        self.state.poller().wait(&mut self.events, timeout)?;
+        self.state.notify.set_awake();
         if self.events.is_empty() {
             if self.poll_completed() {
                 return Ok(());
@@ -463,56 +465,65 @@ impl Driver {
         } else if has_completed {
             self.poll_completed();
         }
-        self.with_events(|this, events| {
-            for event in events.iter() {
-                trace!("receive {} for {:?}", event.key, event);
-                // SAFETY: user_data is promised to be valid.
-                let key = unsafe { BorrowedKey::from_raw(event.key) };
-                let mut op = key.borrow();
-                let op_type = op.carrier.op_type();
-                match op_type {
-                    None => {
-                        // On epoll, multiple event may be received even if it
-                        // is registered as one-shot. It
-                        // is safe to ignore it.
-                        trace!("op {} is completed", event.key);
-                    }
-                    Some(OpType::Fd(_)) => {
-                        // FIXME: This should not happen
-                        let Some(fd) = op.extra().as_poll().next_fd() else {
+        let res = self.state.poll_events(&self.events);
+        // Clear the notification state to avoid empty loops.
+        self.state.notify.set_awake();
+        res
+    }
+}
+
+impl PollState {
+    fn poll_events(&mut self, events: &Events) -> io::Result<()> {
+        for event in events.iter() {
+            trace!("receive {} for {:?}", event.key, event);
+            // SAFETY: user_data is promised to be valid.
+            let key = unsafe { BorrowedKey::from_raw(event.key) };
+            let mut op = key.borrow();
+            let op_type = op.carrier.op_type();
+            match op_type {
+                None => {
+                    // On epoll, multiple event may be received even if it
+                    // is registered as one-shot. It
+                    // is safe to ignore it.
+                    trace!("op {} is completed", event.key);
+                }
+                Some(OpType::Fd(_)) => {
+                    // FIXME: This should not happen
+                    let Some(fd) = op.extra().as_poll().next_fd() else {
+                        continue;
+                    };
+                    drop(op);
+                    self.poll_one(event, fd)?;
+                }
+                #[cfg(aio)]
+                Some(OpType::Aio(aiocbp)) => {
+                    drop(op);
+                    let err = unsafe { libc::aio_error(aiocbp.as_ptr()) };
+                    let res = match err {
+                        // If the user_data is reused but the previously
+                        // registered event still emits (for example, HUP in
+                        // epoll; however it is impossible now because we
+                        // only use AIO on FreeBSD), we'd better ignore the
+                        // current one and wait for the real event.
+                        libc::EINPROGRESS => {
+                            trace!("op {} is not completed", key.as_raw());
                             continue;
-                        };
-                        drop(op);
-                        this.poll_one(event, fd)?;
-                    }
-                    #[cfg(aio)]
-                    Some(OpType::Aio(aiocbp)) => {
-                        drop(op);
-                        let err = unsafe { libc::aio_error(aiocbp.as_ptr()) };
-                        let res = match err {
-                            // If the user_data is reused but the previously
-                            // registered event still emits (for example, HUP in
-                            // epoll; however it is impossible now because we
-                            // only use AIO on FreeBSD), we'd better ignore the
-                            // current one and wait for the real event.
-                            libc::EINPROGRESS => {
-                                trace!("op {} is not completed", key.as_raw());
-                                continue;
-                            }
-                            _ => syscall!(libc::aio_return(aiocbp.as_ptr())),
-                        };
-                        let key = unsafe { ErasedKey::from_raw(event.key) };
-                        Entry::new(key, res).notify()
-                    }
+                        }
+                        _ => syscall!(libc::aio_return(aiocbp.as_ptr())),
+                    };
+                    let key = unsafe { ErasedKey::from_raw(event.key) };
+                    Entry::new(key, res).notify()
                 }
             }
+        }
 
-            Ok(())
-        })
+        Ok(())
     }
+}
 
+impl Driver {
     pub fn waker(&self) -> Waker {
-        Waker::from(self.notify.clone())
+        Waker::from(self.state.notify.clone())
     }
 
     pub fn pop_multishot(&mut self, _: &ErasedKey) -> Option<BufResult<usize, crate::sys::Extra>> {
@@ -522,11 +533,11 @@ impl Driver {
 
 impl AsRawFd for Driver {
     fn as_raw_fd(&self) -> RawFd {
-        self.poller().as_raw_fd()
+        self.state.poller().as_raw_fd()
     }
 }
 
-impl Drop for Driver {
+impl Drop for PollState {
     fn drop(&mut self) {
         for fd in self.registry.keys() {
             unsafe {
