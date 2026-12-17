@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0-beta.3](https://github.com/compio-rs/compio/compare/compio-ws-v0.5.0-beta.2...compio-ws-v0.5.0-beta.3) - 2026-12-17
+
+### Added
+
+- *(ws,quic,tls)* [**breaking**] remove deprecated ring ([#1185](https://github.com/compio-rs/compio/pull/1185))
+
+### Fixed
+
+- *(tls,quic,ws)* ignore deprecated warnings from rustls ([#1182](https://github.com/compio-rs/compio/pull/1182))
+
 ## 0.5.0-beta.2 - 2026-11-29
 
 ### Changed

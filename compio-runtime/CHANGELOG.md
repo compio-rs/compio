@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0-beta.3](https://github.com/compio-rs/compio/compare/compio-runtime-v0.13.0-beta.2...compio-runtime-v0.13.0-beta.3) - 2026-12-17
+
+### Added
+
+- *(driver/iour)* expose the remaining io-uring setup flags ([#1198](https://github.com/compio-rs/compio/pull/1198))
+- *(driver)* unbounded asyncify
+- *(runtime)* yield_now ([#1188](https://github.com/compio-rs/compio/pull/1188))
+- *(runtime)* add pluggable Clock trait and time::Instant ([#1179](https://github.com/compio-rs/compio/pull/1179))
+
+### Changed
+
+- [**breaking**] blocking pool ([#1201](https://github.com/compio-rs/compio/pull/1201))
+
+### Fixed
+
+- *(runtime)* prune expired cancellation registrations ([#1193](https://github.com/compio-rs/compio/pull/1193))
+
+### Other
+
+- *(executor,runtime)* [**breaking**] adapt task polling to a target tick duration ([#1199](https://github.com/compio-rs/compio/pull/1199))
+- *(runtime)* avoid duplicate waker updates in multishot polls ([#1194](https://github.com/compio-rs/compio/pull/1194))
+- *(runtime)* poll timers with one lookup and an unwrapped waker ([#1192](https://github.com/compio-rs/compio/pull/1192))
+
 ## 0.13.0-beta.2 - 2026-11-29
 
 ### Added
