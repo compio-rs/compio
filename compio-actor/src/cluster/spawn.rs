@@ -8,6 +8,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 
+use compio_dispatcher::SpawnHandle;
 use futures_channel::oneshot;
 use futures_util::FutureExt;
 
@@ -130,7 +131,7 @@ pub enum SpawnFuture<A: Actor> {
     #[doc(hidden)]
     Pending {
         mailbox: Mailbox<A>,
-        result: oneshot::Receiver<Result<ActorExit<A::Error>, ()>>,
+        result: SpawnHandle<Result<ActorExit<A::Error>, ()>>,
         started: oneshot::Receiver<Result<(), A::Error>>,
     },
 }
@@ -142,7 +143,7 @@ impl<A: Actor> SpawnFuture<A> {
 
     fn pending(
         mailbox: Mailbox<A>,
-        result: oneshot::Receiver<Result<ActorExit<A::Error>, ()>>,
+        result: SpawnHandle<Result<ActorExit<A::Error>, ()>>,
         started: oneshot::Receiver<Result<(), A::Error>>,
     ) -> Self {
         Self::Pending {

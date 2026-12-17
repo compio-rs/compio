@@ -5,7 +5,7 @@ use compio::{
     dispatcher::Dispatcher,
     io::{AsyncRead, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    runtime::spawn,
+    runtime::{ResumeUnwind, spawn},
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 
@@ -43,6 +43,8 @@ async fn main() {
             .unwrap();
         handles.push(handle);
     }
-    while handles.next().await.is_some() {}
+    while let Some(result) = handles.next().await {
+        result.resume_unwind().expect("dispatched task cancelled");
+    }
     dispatcher.join().await.unwrap();
 }

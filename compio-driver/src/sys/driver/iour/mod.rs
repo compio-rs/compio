@@ -1,6 +1,5 @@
 use std::{
     marker::PhantomData,
-    panic::AssertUnwindSafe,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -28,7 +27,6 @@ cfg_select! {
     }
 }
 
-use flume::{Receiver, Sender};
 use io_uring::{
     EnterFlags, IoUring,
     cqueue::more,
@@ -38,10 +36,9 @@ use io_uring::{
 use slotmap::{DefaultKey, SlotMap};
 
 use crate::{
-    AsyncifyPool, DriverType, Entry, ProactorBuilder,
+    AsyncifyPool, CompletionQueue, DriverType, ProactorBuilder,
     key::{BorrowedKey, ErasedKey},
     op::OpCodeFlag,
-    panic::catch_unwind_io,
     sys::pal::is_kernel_at_least,
 };
 
@@ -71,9 +68,7 @@ bitflags::bitflags! {
 pub(crate) struct Driver {
     inner: IoUring<SEntry, CEntry>,
     notifier: Notifier,
-    pool: AsyncifyPool,
-    completed_tx: Sender<Entry>,
-    completed_rx: Receiver<Entry>,
+    pool: AsyncifyPool<CompletionQueue>,
     flags: DriverFlags,
     drop_timeout: Duration,
     /// Keys leaked via `into_raw()` into io_uring user_data.
@@ -175,8 +170,6 @@ impl Driver {
             submitter.register_eventfd(fd)?;
         }
 
-        let (completed_tx, completed_rx) = flume::unbounded();
-
         // NO_IOWAIT needs kernel 6.15+ (the IORING_FEAT_NO_IOWAIT feature bit)
         // and is meaningless under SQPOLL: the polling thread, not an `enter`
         // wait, drives submission, so there is no CQE wait to mark.
@@ -197,10 +190,8 @@ impl Driver {
 
         Ok(Self {
             inner,
+            pool: AsyncifyPool::for_driver(builder, notifier.waker()),
             notifier,
-            completed_tx,
-            completed_rx,
-            pool: builder.create_or_get_thread_pool(),
             flags,
             drop_timeout: builder.drop_timeout,
             in_flight: SlotMap::new(),
@@ -210,6 +201,10 @@ impl Driver {
 
     pub fn driver_type(&self) -> DriverType {
         DriverType::IoUring
+    }
+
+    pub fn blocking_pool(&self) -> &AsyncifyPool<CompletionQueue> {
+        &self.pool
     }
 
     #[allow(dead_code)]
@@ -343,15 +338,6 @@ impl Driver {
                 submitter.enter::<libc::sigset_t>(to_submit, want_sqe as u32, flags.bits(), None)
             }
         }
-    }
-
-    fn poll_blocking(&mut self) -> bool {
-        let mut has_entry = false;
-        while let Ok(entry) = self.completed_rx.try_recv() {
-            entry.notify();
-            has_entry = true;
-        }
-        has_entry
     }
 
     fn poll_entries(&mut self) -> bool {
@@ -502,17 +488,7 @@ impl Driver {
     }
 
     fn push_blocking(&mut self, key: ErasedKey) {
-        let waker = self.waker();
-        let completed = self.completed_tx.clone();
-        // SAFETY: we're submitting into the driver, so it's safe to freeze
-        // here.
-        let mut key = unsafe { key.freeze() };
-        let closure = move || {
-            let res = catch_unwind_io(AssertUnwindSafe(|| key.as_mut().carrier.call_blocking()));
-            let _ = completed.send(Entry::new(key.into_inner(), res));
-            waker.wake();
-        };
-        self.pool.enqueue(closure);
+        self.pool.submit(key, |op| op.carrier.call_blocking());
     }
 
     pub fn flush(&mut self) -> bool {
@@ -542,7 +518,7 @@ impl Driver {
         instrument!(compio_log::Level::TRACE, "poll", ?timeout);
         self.check_enabled()?;
 
-        if self.poll_blocking() {
+        if self.pool.poll() {
             return Ok(());
         }
 
@@ -732,8 +708,8 @@ impl CancelOnDrop for Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        let timeout = self.drop_timeout;
-        self.shutdown(timeout);
+        let deadline = self.shutdown(self.drop_timeout);
+        self.pool.drain_for_drop(deadline);
     }
 }
 

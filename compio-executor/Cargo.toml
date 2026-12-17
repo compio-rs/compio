@@ -15,6 +15,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 compio-log = { workspace = true }
+compio-task = { workspace = true }
 
 compio-send-wrapper = { workspace = true }
 crossbeam-queue = { workspace = true }

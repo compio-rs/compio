@@ -45,8 +45,7 @@ use std::{
     time::Duration,
 };
 
-use compio_buf::{BufResult, IntoInner};
-use compio_driver::{AsRawFd, DriverType, OpCode, Proactor, ProactorBuilder, RawFd, op::Asyncify};
+use compio_driver::{AsRawFd, DriverType, OpCode, Proactor, ProactorBuilder, RawFd};
 pub use compio_driver::{BufferPool, ErrorExt};
 pub use compio_executor::{Clock, JoinError, JoinHandle, ResumeUnwind, SpawnMeta, Timer, console};
 use compio_executor::{Executor, ExecutorConfig};
@@ -322,19 +321,19 @@ impl Runtime {
         f: impl (FnOnce() -> T) + Send + 'static,
         meta: SpawnMeta,
     ) -> JoinHandle<T> {
-        use futures_util::FutureExt;
-
         // The closure is what the console reports as the blocking task, so the
         // future waiting for it below is not reported at all.
         let f = console::instrument_blocking(meta, f);
-        let op = Asyncify::new(move || {
-            // TODO: Refactor blocking pool and handle panic within worker and
-            // propagate it back
-            let res = f();
-            BufResult(Ok(0), res)
-        });
-        let submit = self.submit(op);
-        self.spawn_at(submit.map(|res| res.1.into_inner()), SpawnMeta::untracked())
+        let driver = self.driver.clone();
+        self.spawn_at(
+            async move {
+                let task = driver.borrow().dispatch_blocking(f);
+                task.await
+                    .resume_unwind()
+                    .expect("the pool runs every queued task")
+            },
+            SpawnMeta::untracked(),
+        )
     }
 
     /// Attach a raw file descriptor/handle/socket to the runtime.
@@ -666,9 +665,9 @@ pub fn spawn_at<F: Future + 'static>(future: F, meta: SpawnMeta) -> JoinHandle<F
     Runtime::with_current(|r| r.spawn_at(future, meta))
 }
 
-/// Spawns a blocking task in a new thread, and wait for it.
+/// Spawns a blocking task on the current runtime's thread pool.
 ///
-/// The task will not be cancelled even if the future is dropped.
+/// See [`Runtime::spawn_blocking`] for queueing and cancellation behavior.
 ///
 /// ## Panics
 ///
@@ -683,8 +682,8 @@ pub fn spawn_blocking<T: Send + 'static>(
     spawn_blocking_at(f, meta)
 }
 
-/// Spawns a blocking task in a new thread, attributing it to `meta` instead of
-/// to the caller.
+/// Spawns a blocking task on the current runtime's thread pool, attributing
+/// it to `meta` instead of to the caller.
 ///
 /// See [`Runtime::spawn_at`] for what `meta` is good for.
 ///

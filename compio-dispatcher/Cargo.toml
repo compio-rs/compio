@@ -19,7 +19,7 @@ compio-driver = { workspace = true }
 compio-runtime = { workspace = true }
 
 flume = { workspace = true, default-features = false, features = ["async"] }
-futures-channel = { workspace = true }
+futures-util = { workspace = true }
 
 [dev-dependencies]
 compio-buf = { workspace = true }
@@ -27,7 +27,6 @@ compio-io = { workspace = true }
 compio-net = { workspace = true }
 compio-macros = { workspace = true }
 
-futures-util = { workspace = true }
 tracing = { workspace = true }
 
 [features]

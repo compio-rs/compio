@@ -1,20 +1,18 @@
 use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroUsize,
-    panic::AssertUnwindSafe,
     sync::Arc,
+    time::Instant,
 };
 
-use flume::{Receiver, Sender};
 use polling::{Event, Events, Poller};
 
 mod op;
 pub use op::*;
 
 use crate::{
-    AsyncifyPool, Entry,
+    AsyncifyPool, CompletionQueue, Entry,
     key::BorrowedKey,
-    panic::catch_unwind_io,
     sys::{driver::AwakeFlag, extra::PollExtra, prelude::*},
 };
 
@@ -125,9 +123,9 @@ impl FdQueue {
 pub(crate) struct Driver {
     events: Events,
     state: PollState,
-    pool: AsyncifyPool,
-    completed_tx: Sender<Entry>,
-    completed_rx: Receiver<Entry>,
+    pool: AsyncifyPool<CompletionQueue>,
+    cancelled: Vec<Entry>,
+    drop_timeout: Duration,
 }
 
 struct PollState {
@@ -147,7 +145,7 @@ impl Driver {
         };
         let poll = Poller::new()?;
         let notify = Arc::new(Notify::new(poll));
-        let (completed_tx, completed_rx) = flume::unbounded();
+        let pool = AsyncifyPool::for_driver(builder, Waker::from(notify.clone()));
 
         Ok(Self {
             events,
@@ -155,14 +153,18 @@ impl Driver {
                 notify,
                 registry: HashMap::new(),
             },
-            pool: builder.create_or_get_thread_pool(),
-            completed_tx,
-            completed_rx,
+            pool,
+            cancelled: Vec::new(),
+            drop_timeout: builder.drop_timeout,
         })
     }
 
     pub fn driver_type(&self) -> DriverType {
         DriverType::Poll
+    }
+
+    pub fn blocking_pool(&self) -> &AsyncifyPool<CompletionQueue> {
+        &self.pool
     }
 
     pub(in crate::sys) fn default_extra(&self) -> PollExtra {
@@ -276,7 +278,7 @@ impl Driver {
                 for fd in fds {
                     let entry = self.state.cancel_one(key.clone(), fd);
                     if !pushed && let Some(entry) = entry {
-                        _ = self.completed_tx.send(entry);
+                        self.cancelled.push(entry);
                         pushed = true;
                     }
                 }
@@ -368,23 +370,10 @@ impl Driver {
     }
 
     fn push_blocking(&mut self, key: ErasedKey) {
-        let waker = self.waker();
-        let completed = self.completed_tx.clone();
-        // SAFETY: we're submitting into the driver, so it's safe to freeze
-        // here.
-        let mut key = unsafe { key.freeze() };
-
-        let closure = move || {
-            let operate = || match key.as_mut().carrier.operate() {
-                Poll::Pending => unreachable!("this operation is not non-blocking"),
-                Poll::Ready(res) => res,
-            };
-            let res = catch_unwind_io(AssertUnwindSafe(operate));
-            let _ = completed.send(Entry::new(key.into_inner(), res));
-            waker.wake();
-        };
-
-        self.pool.enqueue(closure);
+        self.pool.submit(key, |op| match op.carrier.operate() {
+            Poll::Pending => unreachable!("this operation is not non-blocking"),
+            Poll::Ready(res) => res,
+        });
     }
 
     pub fn flush(&mut self) -> bool {
@@ -392,12 +381,12 @@ impl Driver {
     }
 
     fn poll_completed(&mut self) -> bool {
-        let mut ret = false;
-        while let Ok(entry) = self.completed_rx.try_recv() {
+        let mut ready = self.pool.poll();
+        for entry in self.cancelled.drain(..) {
             entry.notify();
-            ret = true;
+            ready = true;
         }
-        ret
+        ready
     }
 }
 
@@ -445,7 +434,7 @@ impl Driver {
     pub fn poll(&mut self, mut timeout: Option<Duration>) -> io::Result<()> {
         instrument!(compio_log::Level::TRACE, "poll", ?timeout);
         let timeout_is_some = timeout.is_some();
-        let has_completed = !self.completed_rx.is_empty();
+        let has_completed = !self.cancelled.is_empty() || self.pool.has_completed();
         let need_wait = !self.state.notify.reset();
         if !need_wait || has_completed {
             timeout = Some(Duration::ZERO);
@@ -537,14 +526,16 @@ impl AsRawFd for Driver {
     }
 }
 
-impl Drop for PollState {
+impl Drop for Driver {
     fn drop(&mut self) {
-        for fd in self.registry.keys() {
+        let deadline = Instant::now() + self.drop_timeout;
+        for fd in self.state.registry.keys() {
             unsafe {
                 let fd = BorrowedFd::borrow_raw(*fd);
-                self.poller().delete(fd).ok();
+                self.state.poller().delete(fd).ok();
             }
         }
+        self.pool.drain_for_drop(deadline);
     }
 }
 

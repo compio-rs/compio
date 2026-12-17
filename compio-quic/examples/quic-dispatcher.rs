@@ -3,7 +3,7 @@ use std::num::NonZeroUsize;
 use compio_dispatcher::Dispatcher;
 use compio_io::AsyncWriteExt;
 use compio_quic::{ClientBuilder, Endpoint, ServerBuilder};
-use compio_runtime::spawn;
+use compio_runtime::{ResumeUnwind, spawn};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 
 #[compio_macros::main]
@@ -68,6 +68,8 @@ async fn main() {
             .unwrap();
         handles.push(handle);
     }
-    while handles.next().await.is_some() {}
+    while let Some(result) = handles.next().await {
+        result.resume_unwind().expect("dispatched task cancelled");
+    }
     dispatcher.join().await.unwrap();
 }

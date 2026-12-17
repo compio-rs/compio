@@ -183,6 +183,15 @@ impl Proactor {
         self.driver.driver_type()
     }
 
+    /// Run a task on the same workers as the driver's blocking operations.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the pool's thread limit is zero.
+    pub fn dispatch_blocking<D: Dispatchable>(&self, task: D) -> SpawnHandle<D::Output> {
+        self.driver.blocking_pool().dispatch_with(&Oneshot, task)
+    }
+
     /// Attach an fd to the driver.
     ///
     /// ## Platform specific
@@ -492,9 +501,6 @@ pub(crate) struct Entry {
     result: io::Result<usize>,
 }
 
-unsafe impl Send for Entry {}
-unsafe impl Sync for Entry {}
-
 impl Entry {
     pub(crate) fn new(key: ErasedKey, result: io::Result<usize>) -> Self {
         Self { key, result }
@@ -545,10 +551,10 @@ impl ThreadPoolBuilder {
         }
     }
 
-    pub fn create_or_reuse(&self) -> AsyncifyPool {
+    fn create_or_reuse<C: Callback>(&self, callback: C) -> AsyncifyPool<C> {
         match self {
-            Self::Create { limit, recv_limit } => AsyncifyPool::new(*limit, *recv_limit),
-            Self::Reuse(pool) => pool.clone(),
+            Self::Create { limit, recv_limit } => AsyncifyPool::new(*limit, *recv_limit, callback),
+            Self::Reuse(pool) => pool.with_callback(callback),
         }
     }
 }
@@ -686,7 +692,7 @@ impl ProactorBuilder {
 
     /// Create or reuse the thread pool from the config.
     pub fn create_or_get_thread_pool(&self) -> AsyncifyPool {
-        self.pool_builder.create_or_reuse()
+        self.pool_builder.create_or_reuse(Oneshot)
     }
 
     /// Poll the storage device for io-uring completions instead of relying
@@ -874,7 +880,7 @@ impl ProactorBuilder {
     /// to be cancelled and released.
     ///
     /// Operations that are still in flight after this timeout are leaked,
-    /// because the kernel may still be reading from or writing to their
+    /// because the kernel or a blocking worker may still be accessing their
     /// buffers. The default is 5 seconds.
     pub fn drop_timeout(&mut self, timeout: Duration) -> &mut Self {
         self.drop_timeout = timeout;

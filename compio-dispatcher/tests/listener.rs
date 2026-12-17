@@ -4,7 +4,7 @@ use compio_buf::arrayvec::ArrayVec;
 use compio_dispatcher::Dispatcher;
 use compio_io::{AsyncReadExt, AsyncWriteExt};
 use compio_net::{TcpListener, TcpStream};
-use compio_runtime::spawn;
+use compio_runtime::{ResumeUnwind, spawn};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 
 #[compio_macros::test]
@@ -36,7 +36,9 @@ async fn listener_dispatch() {
             .unwrap();
         handles.push(handle);
     }
-    while handles.next().await.is_some() {}
+    while let Some(result) = handles.next().await {
+        result.resume_unwind().expect("dispatched task cancelled");
+    }
     let (_, results) = futures_util::join!(task, dispatcher.join());
     results.unwrap();
 }

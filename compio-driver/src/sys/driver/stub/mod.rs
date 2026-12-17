@@ -10,7 +10,10 @@ use compile_warning::compile_warning;
 
 compile_warning!("You have to choose at least one of these features: [\"io-uring\", \"polling\"]");
 
-use crate::sys::{extra::StubExtra, prelude::*};
+use crate::{
+    AsyncifyPool, CompletionQueue,
+    sys::{extra::StubExtra, prelude::*},
+};
 
 /// Operations.
 pub trait OpCode {
@@ -44,6 +47,10 @@ impl Driver {
     }
 
     pub fn driver_type(&self) -> DriverType {
+        stub_unimpl()
+    }
+
+    pub fn blocking_pool(&self) -> &AsyncifyPool<CompletionQueue> {
         stub_unimpl()
     }
 
