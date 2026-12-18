@@ -1,6 +1,6 @@
 [package]
 name = "compio-driver"
-version = "0.12.5"
+version = "0.12.6"
 description = "Low-level driver for compio"
 categories = ["asynchronous"]
 keywords = ["async", "iocp", "io-uring"]
