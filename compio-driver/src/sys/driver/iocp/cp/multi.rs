@@ -38,6 +38,14 @@ impl Port {
         let current_id = self.as_raw_handle() as _;
         self.port.poll(timeout, Some(current_id))
     }
+
+    pub fn poll_normal(
+        &self,
+        timeout: Option<Duration>,
+    ) -> io::Result<impl Iterator<Item = RawEntry> + '_> {
+        let current_id = self.as_raw_handle() as _;
+        self.port.poll_normal(timeout, Some(current_id))
+    }
 }
 
 impl AsRawHandle for Port {

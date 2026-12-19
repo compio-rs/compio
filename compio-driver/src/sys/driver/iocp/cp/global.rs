@@ -114,6 +114,13 @@ impl Port {
     ) -> io::Result<impl Iterator<Item = RawEntry> + '_> {
         self.port.poll(timeout, None)
     }
+
+    pub fn poll_normal(
+        &self,
+        timeout: Option<Duration>,
+    ) -> io::Result<impl Iterator<Item = RawEntry> + '_> {
+        self.port.poll_normal(timeout, None)
+    }
 }
 
 impl AsRawHandle for Port {
