@@ -383,6 +383,7 @@ impl Executor {
     }
 
     /// Drop the tasks marked by [`cancel_tagged`](Self::cancel_tagged).
+    #[cold]
     fn reap(&self, queue: &TaskQueue) {
         self.doomed.set(false);
         loop {
@@ -398,6 +399,7 @@ impl Executor {
 
     /// Drop the future of a task that was removed from the queue, and wake its
     /// `JoinHandle`.
+    #[cold]
     fn kill(&self, task: Task) {
         trace!(?task, "Killing task");
         let reaping = self.reaping.replace(true);

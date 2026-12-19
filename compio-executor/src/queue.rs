@@ -164,8 +164,7 @@ impl TaskQueue {
                 let place = inner.map.get_mut(key).expect("Invalid key");
                 debug_assert!(place.task.is_none(), "Task was not taken");
                 if place.doomed {
-                    let item = inner.map.remove(key).expect("Invalid key");
-                    inner.detach(key, &item);
+                    inner.remove_doomed(key);
                     return Some(task);
                 }
                 place.task = Some(task);
@@ -304,12 +303,9 @@ impl Inner {
         }
 
         item.is_hot = true;
-        if let Some(scheduler) = &mut self.scheduler {
-            self.queued += 1;
-            scheduler.schedule(Runnable {
-                key: key.into(),
-                tag: item.tag,
-            });
+        if self.scheduler.is_some() {
+            let tag = item.tag;
+            self.schedule(key, tag);
             return;
         }
 
@@ -320,6 +316,23 @@ impl Inner {
             self.head = Some(key);
         }
         self.tail = Some(key);
+    }
+
+    #[cold]
+    fn schedule(&mut self, key: TaskId, tag: TaskTag) {
+        if let Some(scheduler) = &mut self.scheduler {
+            self.queued += 1;
+            scheduler.schedule(Runnable {
+                key: key.into(),
+                tag,
+            });
+        }
+    }
+
+    #[cold]
+    fn remove_doomed(&mut self, key: TaskId) {
+        let item = self.map.remove(key).expect("Invalid key");
+        self.detach(key, &item);
     }
 
     /// Ask the scheduler for the next runnable task, skipping tasks that have
