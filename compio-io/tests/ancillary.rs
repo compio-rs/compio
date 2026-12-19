@@ -141,3 +141,12 @@ fn test_custom_buffer_cmsg() {
 fn invalid_buffer_length() {
     AncillaryBuf::<1>::new().builder();
 }
+
+#[test]
+fn empty_buffer_yields_nothing() {
+    // `recvmsg` returns an empty control buffer when no message was delivered.
+    let buf = AncillaryBuf::<64>::new();
+    assert_eq!(buf.buf_len(), 0);
+    assert!(unsafe { AncillaryIter::new(&buf) }.next().is_none());
+    assert!(unsafe { AncillaryIter::new(&[]) }.next().is_none());
+}
