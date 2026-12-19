@@ -246,10 +246,6 @@ impl TaskQueue {
         }
     }
 
-    pub fn has_doomed(&self) -> bool {
-        unsafe { self.with_inner(|inner| !inner.doomed.is_empty()) }
-    }
-
     /// Remove the doomed tasks that are not being polled and return them, in
     /// the order they were marked.
     ///

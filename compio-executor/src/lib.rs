@@ -131,6 +131,8 @@ pub struct Executor {
     /// Whether killed tasks are being dropped, so that tasks spawned by their
     /// destructors are killed as well.
     reaping: Cell<bool>,
+    /// Whether `cancel_tagged` marked tasks that have not been dropped yet.
+    doomed: Cell<bool>,
 }
 
 /// Configuration for [`Executor`].
@@ -239,6 +241,7 @@ impl Executor {
             timer: config.timer,
             current_tag: Cell::new(TaskTag::NONE),
             reaping: Cell::new(false),
+            doomed: Cell::new(false),
         };
         executor.set_tick_interval(config.tick_interval);
         executor
@@ -300,7 +303,7 @@ impl Executor {
     pub fn tick(&self) -> bool {
         let queue = self.queue();
         self.shared().drain_sync(|id| queue.make_hot(id));
-        if queue.has_doomed() {
+        if self.doomed.get() {
             self.reap(queue);
         }
 
@@ -371,7 +374,7 @@ impl Executor {
                 self.kill(task);
             }
 
-            if queue.has_doomed() {
+            if self.doomed.get() {
                 self.reap(queue);
             }
         }
@@ -381,6 +384,7 @@ impl Executor {
 
     /// Drop the tasks marked by [`cancel_tagged`](Self::cancel_tagged).
     fn reap(&self, queue: &TaskQueue) {
+        self.doomed.set(false);
         loop {
             let tasks = queue.take_doomed();
             if tasks.is_empty() {
@@ -427,11 +431,12 @@ impl Executor {
     /// ```
     pub fn cancel_tagged(&self, tag: TaskTag) -> usize {
         let count = self.queue().doom_tagged(tag);
-        if count != 0
-            && let Some(waker) = &self.shared().waker
-        {
-            // Get a driver that is waiting for I/O to tick again.
-            waker.wake_by_ref();
+        if count != 0 {
+            self.doomed.set(true);
+            if let Some(waker) = &self.shared().waker {
+                // Get a driver that is waiting for I/O to tick again.
+                waker.wake_by_ref();
+            }
         }
         count
     }
@@ -474,8 +479,7 @@ impl Executor {
     /// Check if there's still scheduled task that needs to be ran.
     #[doc(hidden)]
     pub fn has_task(&self) -> bool {
-        let queue = self.queue();
-        queue.has_hot() || queue.has_doomed()
+        self.doomed.get() || self.queue().has_hot()
     }
 
     /// Returns the number of alive tasks in the executor.
