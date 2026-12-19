@@ -3,7 +3,9 @@ use std::{fmt::Debug, ptr::NonNull};
 use compio_send_wrapper::SendWrapper;
 use slotmap::new_key_type;
 
-use crate::{Shared, TaskTag, console::SpawnMeta, task::Task, util::assert_not_impl};
+use crate::{
+    Runnable, Scheduler, Shared, TaskTag, console::SpawnMeta, task::Task, util::assert_not_impl,
+};
 
 new_key_type! { pub struct TaskId; }
 
@@ -12,7 +14,8 @@ use slotmap::SlotMap;
 
 use crate::UnsafeCell;
 
-/// Owns all live tasks. Only runnable tasks are linked into the FIFO.
+/// Owns all live tasks. Only runnable tasks are linked into the FIFO, or
+/// handed to the [`Scheduler`] if there is one.
 pub struct TaskQueue {
     inner: UnsafeCell<Inner>,
 }
@@ -28,17 +31,23 @@ impl Debug for TaskQueue {
                     .field("map", &inner.map)
                     .field("head", &inner.head)
                     .field("tail", &inner.tail)
+                    .field("scheduler", &inner.scheduler.is_some())
+                    .field("queued", &inner.queued)
                     .finish()
             })
         }
     }
 }
 
-#[derive(Debug)]
 struct Inner {
     map: SlotMap<TaskId, Item>,
+    /// FIFO of runnable tasks, unused with a scheduler.
     head: Option<TaskId>,
     tail: Option<TaskId>,
+    /// Decides the order of runnable tasks instead of the FIFO.
+    scheduler: Option<Box<dyn Scheduler>>,
+    /// Number of runnable tasks handed to the scheduler and not yet popped.
+    queued: usize,
     /// Tasks marked by [`TaskQueue::doom_tagged`] and not yet dropped.
     doomed: Vec<TaskId>,
 }
@@ -55,9 +64,9 @@ struct Item {
 }
 
 impl TaskQueue {
-    pub fn new(size: usize) -> Self {
+    pub fn new(size: usize, scheduler: Option<Box<dyn Scheduler>>) -> Self {
         Self {
-            inner: UnsafeCell::new(Inner::new(size)),
+            inner: UnsafeCell::new(Inner::new(size, scheduler)),
         }
     }
 
@@ -77,7 +86,16 @@ impl TaskQueue {
                     inner.head = None;
                     inner.tail = None;
                     inner.doomed.clear();
-                    inner.map.drain().filter_map(|(_, i)| i.task).collect()
+                    inner.queued = 0;
+                    let Inner { map, scheduler, .. } = inner;
+                    map.drain()
+                        .filter_map(|(key, item)| {
+                            if let Some(scheduler) = scheduler {
+                                scheduler.remove(key.into());
+                            }
+                            item.task
+                        })
+                        .collect()
                 })
             };
 
@@ -96,7 +114,15 @@ impl TaskQueue {
     }
 
     pub fn has_hot(&self) -> bool {
-        unsafe { self.with_inner(|inner| inner.head.is_some()) }
+        unsafe {
+            self.with_inner(|inner| {
+                if inner.scheduler.is_some() {
+                    inner.queued != 0
+                } else {
+                    inner.head.is_some()
+                }
+            })
+        }
     }
 
     /// Number of tasks, including those waiting to be woken.
@@ -108,6 +134,9 @@ impl TaskQueue {
     pub fn pop_hot(&self) -> Option<(TaskId, Task, TaskTag)> {
         unsafe {
             self.with_inner(|inner| {
+                if inner.scheduler.is_some() {
+                    return inner.pop_scheduled();
+                }
                 let key = inner.head?;
                 let item = &mut inner.map[key];
                 debug_assert!(item.is_hot && item.prev.is_none());
@@ -136,7 +165,7 @@ impl TaskQueue {
                 debug_assert!(place.task.is_none(), "Task was not taken");
                 if place.doomed {
                     let item = inner.map.remove(key).expect("Invalid key");
-                    inner.unlink(&item);
+                    inner.detach(key, &item);
                     return Some(task);
                 }
                 place.task = Some(task);
@@ -192,7 +221,7 @@ impl TaskQueue {
                 debug_assert!(item.task.is_none());
 
                 // A task can wake itself even during its final poll.
-                inner.unlink(&item);
+                inner.detach(key, &item);
             })
         }
     }
@@ -237,7 +266,7 @@ impl TaskQueue {
                     if inner.map.get(key).is_some_and(|item| item.task.is_some())
                         && let Some(item) = inner.map.remove(key)
                     {
-                        inner.unlink(&item);
+                        inner.detach(key, &item);
                         tasks.extend(item.task);
                     }
                 }
@@ -258,11 +287,13 @@ impl TaskQueue {
 }
 
 impl Inner {
-    fn new(size: usize) -> Self {
+    fn new(size: usize, scheduler: Option<Box<dyn Scheduler>>) -> Self {
         Self {
             map: SlotMap::with_capacity_and_key(size),
             head: None,
             tail: None,
+            scheduler,
+            queued: 0,
             doomed: Vec::new(),
         }
     }
@@ -277,6 +308,15 @@ impl Inner {
         }
 
         item.is_hot = true;
+        if let Some(scheduler) = &mut self.scheduler {
+            self.queued += 1;
+            scheduler.schedule(Runnable {
+                key: key.into(),
+                tag: item.tag,
+            });
+            return;
+        }
+
         item.prev = self.tail;
         if let Some(tail) = self.tail {
             self.map[tail].next = Some(key);
@@ -286,8 +326,41 @@ impl Inner {
         self.tail = Some(key);
     }
 
-    /// Unlink an item that has been removed from the map from the ready list.
-    fn unlink(&mut self, item: &Item) {
+    /// Ask the scheduler for the next runnable task, skipping tasks that have
+    /// left the queue since they were scheduled.
+    #[cold]
+    fn pop_scheduled(&mut self) -> Option<(TaskId, Task, TaskTag)> {
+        let scheduler = self.scheduler.as_mut()?;
+        while self.queued != 0 {
+            let Some(key) = scheduler.next() else {
+                debug_assert!(false, "Scheduler::next returned None with tasks queued");
+                return None;
+            };
+            let key = TaskId::from(key);
+            let Some(item) = self.map.get_mut(key) else {
+                continue;
+            };
+            if !item.is_hot {
+                continue;
+            }
+            item.is_hot = false;
+            self.queued -= 1;
+            let task = item.task.take().expect("Task has already been taken");
+            return Some((key, task, item.tag));
+        }
+        None
+    }
+
+    /// Take an item that has been removed from the map off the ready list.
+    fn detach(&mut self, key: TaskId, item: &Item) {
+        if let Some(scheduler) = &mut self.scheduler {
+            if item.is_hot {
+                self.queued -= 1;
+            }
+            scheduler.remove(key.into());
+            return;
+        }
+
         if !item.is_hot {
             return;
         }

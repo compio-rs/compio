@@ -29,6 +29,7 @@ use crate::{
 pub mod console;
 mod join_handle;
 mod queue;
+mod scheduler;
 mod tag;
 mod task;
 mod util;
@@ -40,6 +41,7 @@ pub use compio_task::{JoinError, ResumeUnwind};
 pub use console::SpawnMeta;
 use crossbeam_queue::SegQueue;
 pub use join_handle::JoinHandle;
+pub use scheduler::{Runnable, Scheduler, SchedulerFactory, TaskKey};
 pub use tag::TaskTag;
 use util::panic_guard;
 
@@ -160,6 +162,12 @@ pub struct ExecutorConfig {
     /// This is useful for waking up drivers that switch to kernel state when
     /// idle.
     pub waker: Option<Waker>,
+
+    /// Decides the order in which runnable tasks are polled. Defaults to
+    /// `None`, which polls them in FIFO order.
+    ///
+    /// The factory is called once, when the executor is created.
+    pub scheduler: Option<SchedulerFactory>,
 }
 
 impl Default for ExecutorConfig {
@@ -170,6 +178,7 @@ impl Default for ExecutorConfig {
             tick_interval: None,
             timer: Timer::System,
             waker: None,
+            scheduler: None,
         }
     }
 }
@@ -216,7 +225,10 @@ impl Executor {
             waker: config.waker,
             sync: SegQueue::new(),
             pending: AtomicUsize::new(0),
-            queue: SendWrapper::new(TaskQueue::new(config.local_queue_size)),
+            queue: SendWrapper::new(TaskQueue::new(
+                config.local_queue_size,
+                config.scheduler.as_ref().map(SchedulerFactory::build),
+            )),
         }));
 
         let mut executor = Self {
@@ -279,7 +291,8 @@ impl Executor {
     }
 
     /// Append cross-thread wakes to the ready queue and poll tasks in FIFO
-    /// order up to [`max_polls_per_tick`](ExecutorConfig::max_polls_per_tick)
+    /// order, or in the order of the [scheduler](ExecutorConfig::scheduler),
+    /// up to [`max_polls_per_tick`](ExecutorConfig::max_polls_per_tick)
     /// times. A configured [tick interval](ExecutorConfig::tick_interval) can
     /// end the tick earlier.
     ///

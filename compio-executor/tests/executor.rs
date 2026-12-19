@@ -5,7 +5,10 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use compio_executor::{Executor, ExecutorConfig, JoinError, JoinHandle, TaskTag, Timer};
+use compio_executor::{
+    Executor, ExecutorConfig, JoinError, JoinHandle, Runnable, Scheduler, SchedulerFactory,
+    TaskKey, TaskTag, Timer,
+};
 
 std::thread_local! {
     static EXE: Executor = Executor::new();
@@ -731,4 +734,156 @@ fn test_cancel_tagged_with_waker_on_another_thread() {
     .join()
     .unwrap();
     assert!(!exe.tick());
+}
+
+type SchedLog = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, TaskKey, TaskTag)>>>;
+
+/// Polls the most recently scheduled task first, and records what it sees.
+#[derive(Default)]
+struct Lifo {
+    stack: Vec<TaskKey>,
+    log: SchedLog,
+}
+
+impl Scheduler for Lifo {
+    fn schedule(&mut self, task: Runnable) {
+        self.log
+            .lock()
+            .unwrap()
+            .push(("schedule", task.key, task.tag));
+        self.stack.push(task.key);
+    }
+
+    fn next(&mut self) -> Option<TaskKey> {
+        self.stack.pop()
+    }
+
+    fn remove(&mut self, key: TaskKey) {
+        self.log
+            .lock()
+            .unwrap()
+            .push(("remove", key, TaskTag::NONE));
+    }
+}
+
+fn lifo_executor() -> (std::rc::Rc<Executor>, SchedLog) {
+    let log: SchedLog = std::sync::Arc::default();
+    let factory_log = std::sync::Arc::clone(&log);
+    let exe = Executor::with_config(ExecutorConfig {
+        scheduler: Some(SchedulerFactory::new(move || {
+            Box::new(Lifo {
+                stack: Vec::new(),
+                log: factory_log.clone(),
+            })
+        })),
+        ..Default::default()
+    });
+    (std::rc::Rc::new(exe), log)
+}
+
+#[test]
+fn test_scheduler_order_is_honoured() {
+    setup_log();
+
+    let (exe, log) = lifo_executor();
+    let order = std::rc::Rc::new(RefCell::new(Vec::new()));
+    let mut handles = Vec::new();
+    for i in 0..3u64 {
+        let order = order.clone();
+        handles.push(exe.with_tag(TaskTag(i + 1), || {
+            exe.spawn(async move {
+                order.borrow_mut().push((i, 0));
+                yield_now().await;
+                order.borrow_mut().push((i, 1));
+            })
+        }));
+    }
+
+    // LIFO: the last spawned task runs first, and a task that wakes itself
+    // runs again before the others.
+    while exe.tick() {}
+    assert_eq!(
+        *order.borrow(),
+        [(2, 0), (2, 1), (1, 0), (1, 1), (0, 0), (0, 1)]
+    );
+    assert!(handles.iter().all(|h| h.is_finished()));
+    assert_eq!(exe.num_alive_tasks(), 0);
+
+    // Every runnable task and its tag was handed to the scheduler, and every
+    // task was removed once finished.
+    let log = log.lock().unwrap();
+    let scheduled = log.iter().filter(|e| e.0 == "schedule").count();
+    let removed = log.iter().filter(|e| e.0 == "remove").count();
+    assert_eq!(scheduled, 6);
+    assert_eq!(removed, 3);
+    let tags: Vec<_> = log
+        .iter()
+        .filter(|e| e.0 == "schedule")
+        .map(|e| e.2)
+        .take(3)
+        .collect();
+    assert_eq!(tags, [TaskTag(1), TaskTag(2), TaskTag(3)]);
+}
+
+#[test]
+fn test_scheduler_skips_tasks_that_left() {
+    setup_log();
+
+    let (exe, _log) = lifo_executor();
+    let ran = std::rc::Rc::new(Cell::new(0));
+
+    let first = {
+        let ran = ran.clone();
+        exe.spawn(async move { ran.set(ran.get() + 1) })
+    };
+    // Queued but killed and cancelled before it ever runs.
+    let killed = exe.with_tag(TaskTag(1), || {
+        let ran = ran.clone();
+        exe.spawn(async move { ran.set(ran.get() + 10) })
+    });
+    let dropped = {
+        let ran = ran.clone();
+        exe.spawn(async move { ran.set(ran.get() + 100) })
+    };
+    drop(dropped);
+    exe.cancel_tagged(TaskTag(1));
+    assert!(exe.has_task());
+
+    while exe.tick() {}
+    assert_eq!(ran.get(), 1);
+    assert!(first.is_finished() && killed.is_finished());
+    assert_eq!(exe.num_alive_tasks(), 0);
+    assert!(!exe.has_task());
+}
+
+#[test]
+fn test_scheduler_with_cross_thread_wake() {
+    setup_log();
+
+    let (exe, log) = lifo_executor();
+    let (tx, rx) = std::sync::mpsc::channel::<Waker>();
+    let mut sent = false;
+    let task = exe.spawn(std::future::poll_fn(move |cx| {
+        if sent {
+            Poll::Ready(())
+        } else {
+            sent = true;
+            tx.send(cx.waker().clone()).unwrap();
+            Poll::Pending
+        }
+    }));
+    exe.tick();
+    std::thread::spawn(move || rx.recv().unwrap().wake())
+        .join()
+        .unwrap();
+    // The remote wake is drained into the scheduler on the next tick.
+    exe.tick();
+    assert!(task.is_finished());
+    let scheduled = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.0 == "schedule")
+        .count();
+    assert_eq!(scheduled, 2);
 }
