@@ -47,7 +47,10 @@ use std::{
 
 use compio_driver::{AsRawFd, DriverType, OpCode, Proactor, ProactorBuilder, RawFd};
 pub use compio_driver::{BufferPool, ErrorExt};
-pub use compio_executor::{Clock, JoinError, JoinHandle, ResumeUnwind, SpawnMeta, Timer, console};
+pub use compio_executor::{
+    Clock, JoinError, JoinHandle, ResumeUnwind, Runnable, Scheduler, SchedulerFactory, SpawnMeta,
+    TaskKey, TaskTag, Timer, console,
+};
 use compio_executor::{Executor, ExecutorConfig};
 use compio_log::{debug, instrument};
 
@@ -68,18 +71,18 @@ fn not_in_compio_runtime() -> ! {
 /// It is a thread-local runtime, meaning it cannot be sent to other threads.
 #[derive(Clone)]
 pub struct Runtime {
-    scheduler: Rc<Scheduler>,
+    scheduler: Rc<Tasks>,
     driver: Rc<RefCell<Proactor>>,
     #[cfg(feature = "time")]
     timer_runtime: Rc<RefCell<TimerRuntime>>,
 }
 
-struct Scheduler {
+struct Tasks {
     executor: Executor,
     deferred: RefCell<Vec<Waker>>,
 }
 
-impl Scheduler {
+impl Tasks {
     fn wake_deferred(&self) {
         let mut wakers = {
             let mut deferred = self.deferred.borrow_mut();
@@ -193,6 +196,53 @@ impl Runtime {
     /// The return value indicates whether there are still tasks in the queue.
     pub fn run(&self) -> bool {
         self.scheduler.executor.tick()
+    }
+
+    /// Low level API to control the runtime.
+    ///
+    /// Returns whether a task is scheduled to run, or a cancelled task waits
+    /// to be dropped, so that [`run`](Self::run) has work to do.
+    ///
+    /// A loop driving several runtimes on one thread uses this to find the
+    /// runtimes that a task of another one has woken.
+    pub fn has_scheduled_tasks(&self) -> bool {
+        self.scheduler.executor.has_task()
+    }
+
+    /// Returns the tag that a task spawned now gets.
+    ///
+    /// See [`Executor::current_tag`](compio_executor::Executor::current_tag).
+    pub fn current_tag(&self) -> TaskTag {
+        self.scheduler.executor.current_tag()
+    }
+
+    /// Runs `f` with `tag` as the [current tag](Self::current_tag), so that
+    /// the tasks it spawns, and in turn the tasks those spawn, carry `tag`.
+    ///
+    /// ```
+    /// use compio_runtime::{Runtime, TaskTag};
+    ///
+    /// let rt = Runtime::new().unwrap();
+    /// let tag = rt.block_on(async {
+    ///     let rt = Runtime::current();
+    ///     rt.with_tag(TaskTag(1), || {
+    ///         compio_runtime::spawn(async { Runtime::current().current_tag() })
+    ///     })
+    ///     .await
+    /// });
+    /// assert_eq!(tag.unwrap(), TaskTag(1));
+    /// ```
+    pub fn with_tag<R>(&self, tag: TaskTag, f: impl FnOnce() -> R) -> R {
+        self.scheduler.executor.with_tag(tag, f)
+    }
+
+    /// Cancels every task tagged `tag`, and returns how many there are.
+    ///
+    /// Their futures are dropped before the runtime polls another task, and
+    /// their [`JoinHandle`]s return [`JoinError::Cancelled`]. See
+    /// [`Executor::cancel_tagged`](compio_executor::Executor::cancel_tagged).
+    pub fn cancel_tagged(&self, tag: TaskTag) -> usize {
+        self.scheduler.executor.cancel_tagged(tag)
     }
 
     /// Low level API to control the runtime.
@@ -588,6 +638,15 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Sets the [`Scheduler`] that decides the order in which runnable tasks
+    /// are polled. By default they are polled in FIFO order.
+    ///
+    /// The factory is called once for every runtime built.
+    pub fn scheduler(&mut self, factory: SchedulerFactory) -> &mut Self {
+        self.executor_config.scheduler = Some(factory);
+        self
+    }
+
     /// Build [`Runtime`].
     pub fn build(&self) -> io::Result<Runtime> {
         let RuntimeBuilder {
@@ -607,7 +666,7 @@ impl RuntimeBuilder {
             ..*executor_config
         });
         Ok(Runtime {
-            scheduler: Rc::new(Scheduler {
+            scheduler: Rc::new(Tasks {
                 executor,
                 deferred: RefCell::default(),
             }),
