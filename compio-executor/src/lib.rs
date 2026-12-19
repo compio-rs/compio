@@ -21,7 +21,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::queue::{TaskId, TaskQueue};
+use crate::{
+    queue::{TaskId, TaskQueue},
+    task::Task,
+};
 
 pub mod console;
 mod join_handle;
@@ -123,6 +126,9 @@ pub struct Executor {
     tick_interval: Option<Duration>,
     timer: Timer,
     current_tag: Cell<TaskTag>,
+    /// Whether killed tasks are being dropped, so that tasks spawned by their
+    /// destructors are killed as well.
+    reaping: Cell<bool>,
 }
 
 /// Configuration for [`Executor`].
@@ -220,6 +226,7 @@ impl Executor {
             tick_interval: None,
             timer: config.timer,
             current_tag: Cell::new(TaskTag::NONE),
+            reaping: Cell::new(false),
         };
         executor.set_tick_interval(config.tick_interval);
         executor
@@ -259,7 +266,14 @@ impl Executor {
         let tracker = shared.queue.tracker();
         // SAFETY: The executor cannot be sent to another thread.
         let queue = unsafe { shared.queue.get_unchecked() };
-        let task = queue.insert(self.ptr, tracker, fut, meta, self.current_tag.get());
+        let task = queue.insert(
+            self.ptr,
+            tracker,
+            fut,
+            meta,
+            self.current_tag.get(),
+            self.reaping.get(),
+        );
 
         JoinHandle::new(task)
     }
@@ -273,6 +287,9 @@ impl Executor {
     pub fn tick(&self) -> bool {
         let queue = self.queue();
         self.shared().drain_sync(|id| queue.make_hot(id));
+        if queue.has_doomed() {
+            self.reap(queue);
+        }
 
         let limit = self.poll_limit.get();
         // Each poll makes the tag of the polled task current. Give the caller
@@ -336,12 +353,74 @@ impl Executor {
                 // final poll and never calls `Task::drop` on it again.
                 unsafe { task.drop() };
                 queue.remove(id);
-            } else {
-                queue.reset(id, task);
+            } else if let Some(task) = queue.reset(id, task) {
+                // The task was killed while it was being polled.
+                self.kill(task);
+            }
+
+            if queue.has_doomed() {
+                self.reap(queue);
             }
         }
 
         limit
+    }
+
+    /// Drop the tasks marked by [`cancel_tagged`](Self::cancel_tagged).
+    fn reap(&self, queue: &TaskQueue) {
+        loop {
+            let tasks = queue.take_doomed();
+            if tasks.is_empty() {
+                return;
+            }
+            for task in tasks {
+                self.kill(task);
+            }
+        }
+    }
+
+    /// Drop the future of a task that was removed from the queue, and wake its
+    /// `JoinHandle`.
+    fn kill(&self, task: Task) {
+        trace!(?task, "Killing task");
+        let reaping = self.reaping.replace(true);
+        // SAFETY: The task has been removed from the queue, so this is the
+        // only time the executor finalizes it.
+        unsafe { task.kill() };
+        self.reaping.set(reaping);
+    }
+
+    /// Cancels every task tagged `tag`, and returns how many there are.
+    ///
+    /// This includes tasks waiting to be woken, and the calling task itself
+    /// if it has the tag. Their futures are not dropped right away but before
+    /// the executor polls anything else: when the current poll returns, or at
+    /// the start of the next [`tick`](Self::tick). Their [`JoinHandle`]s are
+    /// woken then and return [`JoinError::Cancelled`]. Tasks spawned by the
+    /// destructors of these futures are cancelled as well. Tasks spawned
+    /// afterwards are not affected, even with the same tag.
+    ///
+    /// ```
+    /// use compio_executor::{Executor, TaskTag};
+    ///
+    /// let exe = Executor::new();
+    /// let task = exe.with_tag(TaskTag(1), || exe.spawn(std::future::pending::<()>()));
+    /// exe.tick();
+    ///
+    /// assert_eq!(exe.cancel_tagged(TaskTag(1)), 1);
+    /// exe.tick();
+    /// assert!(task.is_finished());
+    /// assert_eq!(exe.num_alive_tasks(), 0);
+    /// ```
+    pub fn cancel_tagged(&self, tag: TaskTag) -> usize {
+        let count = self.queue().doom_tagged(tag);
+        if count != 0
+            && let Some(waker) = &self.shared().waker
+        {
+            // Get a driver that is waiting for I/O to tick again.
+            waker.wake_by_ref();
+        }
+        count
     }
 
     /// Returns the tag that a task spawned now gets.
@@ -382,7 +461,8 @@ impl Executor {
     /// Check if there's still scheduled task that needs to be ran.
     #[doc(hidden)]
     pub fn has_task(&self) -> bool {
-        self.queue().has_hot()
+        let queue = self.queue();
+        queue.has_hot() || queue.has_doomed()
     }
 
     /// Returns the number of alive tasks in the executor.

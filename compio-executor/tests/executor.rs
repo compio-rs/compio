@@ -501,3 +501,234 @@ fn test_with_tag_restores_on_unwind() {
     assert!(res.is_err());
     assert_eq!(exe.current_tag(), TaskTag::NONE);
 }
+
+/// Sets a flag when dropped.
+struct DropFlag(std::rc::Rc<Cell<bool>>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.set(true);
+    }
+}
+
+#[test]
+fn test_cancel_tagged_drops_only_tagged_tasks() {
+    setup_log();
+
+    let exe = std::rc::Rc::new(Executor::new());
+    let parked_dropped = std::rc::Rc::new(Cell::new(false));
+    let queued_dropped = std::rc::Rc::new(Cell::new(false));
+
+    let (parked, queued, child) = exe.with_tag(TaskTag(1), || {
+        let guard = DropFlag(parked_dropped.clone());
+        let parked = exe.spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await
+        });
+        let guard = DropFlag(queued_dropped.clone());
+        let queued = exe.spawn(async move {
+            let _guard = guard;
+            loop {
+                yield_now().await;
+            }
+        });
+        // Spawned from inside a tagged task, so it inherits the tag.
+        let inner = exe.clone();
+        let child =
+            exe.spawn(async move { inner.spawn(std::future::pending::<()>()).await.unwrap_err() });
+        (parked, queued, child)
+    });
+    let other = exe.with_tag(TaskTag(2), || {
+        exe.spawn(async {
+            loop {
+                yield_now().await;
+            }
+        })
+    });
+    // Waits for a killed task from outside the tag.
+    let waiter = exe.spawn(async move { parked.await.unwrap_err() });
+
+    exe.tick();
+    assert_eq!(exe.num_alive_tasks(), 6);
+    assert!(!parked_dropped.get() && !queued_dropped.get());
+
+    assert_eq!(exe.cancel_tagged(TaskTag(1)), 4);
+    // Cancelling twice marks nothing new.
+    assert_eq!(exe.cancel_tagged(TaskTag(1)), 0);
+    // Deferred until the executor runs again.
+    assert!(!parked_dropped.get());
+    assert!(exe.has_task());
+
+    exe.tick();
+    assert!(parked_dropped.get() && queued_dropped.get());
+    assert!(queued.is_finished() && child.is_finished());
+    assert!(!other.is_finished());
+    // The waiter was woken and saw the cancellation.
+    assert!(waiter.is_finished());
+    assert!(matches!(
+        block_on_local(&exe, waiter),
+        Ok(JoinError::Cancelled)
+    ));
+    assert!(matches!(
+        block_on_local(&exe, queued),
+        Err(JoinError::Cancelled)
+    ));
+    assert_eq!(exe.num_alive_tasks(), 1);
+    drop(other);
+    exe.tick();
+    assert_eq!(exe.num_alive_tasks(), 0);
+}
+
+fn block_on_local<F: Future>(exe: &Executor, f: F) -> F::Output {
+    let cx = &mut Context::from_waker(Waker::noop());
+    let mut f = pin!(f);
+    loop {
+        if let Poll::Ready(res) = f.as_mut().poll(cx) {
+            return res;
+        }
+        exe.tick();
+    }
+}
+
+#[test]
+fn test_cancel_tagged_from_inside_the_task() {
+    setup_log();
+
+    let exe = std::rc::Rc::new(Executor::new());
+    let after = std::rc::Rc::new(Cell::new(false));
+
+    // A task that kills its own tag is dropped once its poll returns.
+    let suicide = {
+        let (inner, after) = (exe.clone(), after.clone());
+        exe.with_tag(TaskTag(1), || {
+            exe.spawn(async move {
+                assert_eq!(inner.cancel_tagged(TaskTag(1)), 1);
+                yield_now().await;
+                after.set(true);
+            })
+        })
+    };
+    // A task that kills its own tag and completes in the same poll completes.
+    let finisher = {
+        let inner = exe.clone();
+        exe.with_tag(TaskTag(2), || {
+            exe.spawn(async move {
+                inner.cancel_tagged(TaskTag(2));
+                42
+            })
+        })
+    };
+
+    exe.tick();
+    exe.tick();
+    assert!(!after.get());
+    assert!(matches!(
+        block_on_local(&exe, suicide),
+        Err(JoinError::Cancelled)
+    ));
+    assert!(matches!(block_on_local(&exe, finisher), Ok(42)));
+    assert_eq!(exe.num_alive_tasks(), 0);
+}
+
+#[test]
+fn test_cancel_tagged_kills_tasks_spawned_by_destructors() {
+    setup_log();
+
+    struct SpawnOnDrop(std::rc::Rc<Executor>, std::rc::Rc<Cell<bool>>);
+
+    impl Drop for SpawnOnDrop {
+        fn drop(&mut self) {
+            let ran = self.1.clone();
+            self.0
+                .spawn(async move {
+                    ran.set(true);
+                })
+                .detach();
+        }
+    }
+
+    let exe = std::rc::Rc::new(Executor::new());
+    let ran = std::rc::Rc::new(Cell::new(false));
+    let guard = SpawnOnDrop(exe.clone(), ran.clone());
+    exe.with_tag(TaskTag(1), || {
+        exe.spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await
+        })
+        .detach()
+    });
+    exe.tick();
+
+    exe.cancel_tagged(TaskTag(1));
+    exe.tick();
+    exe.tick();
+    assert!(!ran.get());
+    assert_eq!(exe.num_alive_tasks(), 0);
+}
+
+#[test]
+fn test_cancel_tagged_wakes_the_driver() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Count(AtomicUsize);
+
+    impl std::task::Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let count = Arc::new(Count(AtomicUsize::new(0)));
+    let exe = Executor::with_config(ExecutorConfig {
+        waker: Some(Waker::from(count.clone())),
+        ..Default::default()
+    });
+    let task = exe.with_tag(TaskTag(1), || exe.spawn(std::future::pending::<()>()));
+    exe.tick();
+    let before = count.0.load(Ordering::Relaxed);
+
+    assert_eq!(exe.cancel_tagged(TaskTag(2)), 0);
+    assert_eq!(count.0.load(Ordering::Relaxed), before);
+    assert_eq!(exe.cancel_tagged(TaskTag(1)), 1);
+    assert_eq!(count.0.load(Ordering::Relaxed), before + 1);
+    exe.tick();
+    assert!(task.is_finished());
+}
+
+#[test]
+fn test_cancel_tagged_with_waker_on_another_thread() {
+    setup_log();
+
+    let exe = Executor::new();
+    let (tx, rx) = std::sync::mpsc::channel::<Waker>();
+    let task = exe.with_tag(TaskTag(1), || {
+        exe.spawn(std::future::poll_fn(move |cx| {
+            tx.send(cx.waker().clone()).unwrap();
+            Poll::<()>::Pending
+        }))
+    });
+    exe.tick();
+    let waker = rx.recv().unwrap();
+
+    exe.cancel_tagged(TaskTag(1));
+    exe.tick();
+    assert_eq!(exe.num_alive_tasks(), 0);
+
+    // Waking a killed task from elsewhere does nothing; the join handle can be
+    // awaited on another thread too.
+    std::thread::spawn(move || {
+        waker.wake();
+        let cx = &mut Context::from_waker(Waker::noop());
+        let mut task = pin!(task);
+        assert!(matches!(
+            task.as_mut().poll(cx),
+            Poll::Ready(Err(JoinError::Cancelled))
+        ));
+    })
+    .join()
+    .unwrap();
+    assert!(!exe.tick());
+}

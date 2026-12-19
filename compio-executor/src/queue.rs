@@ -39,6 +39,8 @@ struct Inner {
     map: SlotMap<TaskId, Item>,
     head: Option<TaskId>,
     tail: Option<TaskId>,
+    /// Tasks marked by [`TaskQueue::doom_tagged`] and not yet dropped.
+    doomed: Vec<TaskId>,
 }
 
 #[derive(Debug)]
@@ -48,6 +50,8 @@ struct Item {
     task: Option<Task>,
     tag: TaskTag,
     is_hot: bool,
+    /// To be dropped instead of polled again.
+    doomed: bool,
 }
 
 impl TaskQueue {
@@ -72,6 +76,7 @@ impl TaskQueue {
                 self.with_inner(|inner| {
                     inner.head = None;
                     inner.tail = None;
+                    inner.doomed.clear();
                     inner.map.drain().filter_map(|(_, i)| i.task).collect()
                 })
             };
@@ -120,12 +125,22 @@ impl TaskQueue {
         }
     }
 
-    pub fn reset(&self, key: TaskId, task: Task) {
+    /// Put a task back after a poll that did not complete it.
+    ///
+    /// Returns the task instead if it was doomed meanwhile; it is then removed
+    /// and must be killed by the caller.
+    pub fn reset(&self, key: TaskId, task: Task) -> Option<Task> {
         unsafe {
             self.with_inner(|inner| {
                 let place = inner.map.get_mut(key).expect("Invalid key");
                 debug_assert!(place.task.is_none(), "Task was not taken");
+                if place.doomed {
+                    let item = inner.map.remove(key).expect("Invalid key");
+                    inner.unlink(&item);
+                    return Some(task);
+                }
                 place.task = Some(task);
+                None
             })
         }
     }
@@ -137,6 +152,7 @@ impl TaskQueue {
         future: F,
         meta: SpawnMeta,
         tag: TaskTag,
+        doomed: bool,
     ) -> Task {
         unsafe {
             self.with_inner(|inner| {
@@ -150,9 +166,14 @@ impl TaskQueue {
                         task: Some(ptr),
                         tag,
                         is_hot: false,
+                        doomed,
                     }
                 });
-                inner.make_hot(key);
+                if doomed {
+                    inner.doomed.push(key);
+                } else {
+                    inner.make_hot(key);
+                }
                 ret.take().expect("Task was not initialized")
             })
         }
@@ -171,18 +192,56 @@ impl TaskQueue {
                 debug_assert!(item.task.is_none());
 
                 // A task can wake itself even during its final poll.
-                if item.is_hot {
-                    if let Some(prev) = item.prev {
-                        inner.map[prev].next = item.next;
-                    } else {
-                        inner.head = item.next;
-                    }
-                    if let Some(next) = item.next {
-                        inner.map[next].prev = item.prev;
-                    } else {
-                        inner.tail = item.prev;
+                inner.unlink(&item);
+            })
+        }
+    }
+
+    /// Mark every task tagged `tag` to be dropped by [`take_doomed`], and
+    /// return how many were newly marked.
+    ///
+    /// [`take_doomed`]: Self::take_doomed
+    pub fn doom_tagged(&self, tag: TaskTag) -> usize {
+        unsafe {
+            self.with_inner(|inner| {
+                let mut count = 0;
+                for (key, item) in &mut inner.map {
+                    if item.tag == tag && !item.doomed {
+                        item.doomed = true;
+                        inner.doomed.push(key);
+                        count += 1;
                     }
                 }
+                count
+            })
+        }
+    }
+
+    pub fn has_doomed(&self) -> bool {
+        unsafe { self.with_inner(|inner| !inner.doomed.is_empty()) }
+    }
+
+    /// Remove the doomed tasks that are not being polled and return them, in
+    /// the order they were marked.
+    ///
+    /// A doomed task that is being polled stays; [`reset`] returns it instead
+    /// once its poll is over.
+    ///
+    /// [`reset`]: Self::reset
+    pub fn take_doomed(&self) -> Vec<Task> {
+        unsafe {
+            self.with_inner(|inner| {
+                let doomed = std::mem::take(&mut inner.doomed);
+                let mut tasks = Vec::with_capacity(doomed.len());
+                for key in doomed {
+                    if inner.map.get(key).is_some_and(|item| item.task.is_some())
+                        && let Some(item) = inner.map.remove(key)
+                    {
+                        inner.unlink(&item);
+                        tasks.extend(item.task);
+                    }
+                }
+                tasks
             })
         }
     }
@@ -204,6 +263,7 @@ impl Inner {
             map: SlotMap::with_capacity_and_key(size),
             head: None,
             tail: None,
+            doomed: Vec::new(),
         }
     }
 
@@ -224,5 +284,22 @@ impl Inner {
             self.head = Some(key);
         }
         self.tail = Some(key);
+    }
+
+    /// Unlink an item that has been removed from the map from the ready list.
+    fn unlink(&mut self, item: &Item) {
+        if !item.is_hot {
+            return;
+        }
+        if let Some(prev) = item.prev {
+            self.map[prev].next = item.next;
+        } else {
+            self.head = item.next;
+        }
+        if let Some(next) = item.next {
+            self.map[next].prev = item.prev;
+        } else {
+            self.tail = item.prev;
+        }
     }
 }

@@ -365,6 +365,47 @@ impl Task {
         trace!("Completed");
     }
 
+    /// Drop the future like [`drop`](Self::drop), but wake the `JoinHandle`
+    /// instead of dropping its waker, so that it observes the cancellation.
+    ///
+    /// # Safety
+    ///
+    /// Can only be called by the Executor once, instead of `drop`.
+    pub unsafe fn kill(&self) {
+        instrument!(compio_log::Level::TRACE, "Task::kill", id = ?self.header().id);
+
+        let header = self.header();
+        debug_assert!(
+            header.tracker.valid(),
+            "kill should only be called by Executor"
+        );
+        let state = header.state.set_dropped();
+
+        header.shared.store(ptr::null_mut(), Release);
+
+        if ::std::thread::panicking() {
+            trace!("Skipping content drops during panic");
+            return;
+        }
+
+        if !state.is_completed() {
+            trace!("Dropping future");
+            unsafe { (header.vtable.drop_future)(self.0, false) };
+        }
+
+        // As in `drop`, a remote `JoinHandle` that is setting its waker checks
+        // the state afterwards and sees the cancellation itself.
+        if state.has_waker() && !state.is_setting_waker() {
+            trace!("Waking up JoinHandle");
+            // SAFETY: HAS_WAKER was set and has been cleared by `set_dropped`,
+            // so the slot is initialized and nobody else reads it any more.
+            let waker = header
+                .waker
+                .with_mut(|ptr| unsafe { (*ptr).assume_init_read() });
+            waker.wake();
+        }
+    }
+
     /// Returns true if this Task has been finalized, either because it's been
     /// completed or canceled.
     pub(crate) fn is_finished(&self) -> bool {
