@@ -26,6 +26,7 @@ use crate::queue::{TaskId, TaskQueue};
 pub mod console;
 mod join_handle;
 mod queue;
+mod tag;
 mod task;
 mod util;
 mod waker;
@@ -36,6 +37,7 @@ pub use compio_task::{JoinError, ResumeUnwind};
 pub use console::SpawnMeta;
 use crossbeam_queue::SegQueue;
 pub use join_handle::JoinHandle;
+pub use tag::TaskTag;
 use util::panic_guard;
 
 cfg_select! {
@@ -120,6 +122,7 @@ pub struct Executor {
     poll_limit: Cell<u32>,
     tick_interval: Option<Duration>,
     timer: Timer,
+    current_tag: Cell<TaskTag>,
 }
 
 /// Configuration for [`Executor`].
@@ -216,6 +219,7 @@ impl Executor {
             poll_limit: Cell::default(),
             tick_interval: None,
             timer: config.timer,
+            current_tag: Cell::new(TaskTag::NONE),
         };
         executor.set_tick_interval(config.tick_interval);
         executor
@@ -235,6 +239,8 @@ impl Executor {
     }
 
     /// Spawn a future onto the executor.
+    ///
+    /// The task gets the [current tag](Self::current_tag).
     #[track_caller]
     pub fn spawn<F: Future + 'static>(&self, fut: F) -> JoinHandle<F::Output> {
         self.spawn_at(fut, SpawnMeta::capture())
@@ -253,7 +259,7 @@ impl Executor {
         let tracker = shared.queue.tracker();
         // SAFETY: The executor cannot be sent to another thread.
         let queue = unsafe { shared.queue.get_unchecked() };
-        let task = queue.insert(self.ptr, tracker, fut, meta);
+        let task = queue.insert(self.ptr, tracker, fut, meta, self.current_tag.get());
 
         JoinHandle::new(task)
     }
@@ -269,16 +275,21 @@ impl Executor {
         self.shared().drain_sync(|id| queue.make_hot(id));
 
         let limit = self.poll_limit.get();
-        if let Some(target) = self.tick_interval {
-            if !queue.has_hot() {
-                return false;
+        // Each poll makes the tag of the polled task current. Give the caller
+        // its own tag back afterwards.
+        let outer = self.current_tag.get();
+        let more = if let Some(target) = self.tick_interval {
+            let more = queue.has_hot();
+            if more {
+                self.run_adaptive(queue, limit, target);
             }
-            self.run_adaptive(queue, limit, target);
-        } else if Self::run(queue, limit) < limit {
-            return false;
-        }
+            more
+        } else {
+            self.run(queue, limit) == limit
+        };
+        self.current_tag.set(outer);
 
-        queue.has_hot()
+        more && queue.has_hot()
     }
 
     fn run_adaptive(&self, queue: &TaskQueue, limit: u32, target: Duration) {
@@ -290,7 +301,7 @@ impl Executor {
         let mut polls = 0;
         let elapsed = loop {
             let batch = (limit - polls).min(BATCH);
-            let ran = Self::run(queue, batch);
+            let ran = self.run(queue, batch);
             polls += ran;
             let elapsed = self.timer.now().saturating_duration_since(start);
             if ran < batch || polls == limit || elapsed >= target {
@@ -309,11 +320,12 @@ impl Executor {
         }
     }
 
-    fn run(queue: &TaskQueue, limit: u32) -> u32 {
+    fn run(&self, queue: &TaskQueue, limit: u32) -> u32 {
         for polls in 0..limit {
-            let Some((id, task)) = queue.pop_hot() else {
+            let Some((id, task, tag)) = queue.pop_hot() else {
                 return polls;
             };
+            self.current_tag.set(tag);
 
             // SAFETY: Only the owning executor polls this task. Completed
             // tasks are removed from the queue before they can be run again.
@@ -330,6 +342,41 @@ impl Executor {
         }
 
         limit
+    }
+
+    /// Returns the tag that a task spawned now gets.
+    ///
+    /// This is the tag of the task being polled, inside
+    /// [`with_tag`](Self::with_tag) the tag passed to it, and
+    /// [`TaskTag::NONE`] otherwise.
+    pub fn current_tag(&self) -> TaskTag {
+        self.current_tag.get()
+    }
+
+    /// Runs `f` with `tag` as the [current tag](Self::current_tag), so that
+    /// the tasks it spawns, and in turn the tasks those spawn, carry `tag`.
+    ///
+    /// ```
+    /// use compio_executor::{Executor, TaskTag};
+    ///
+    /// let exe = Executor::new();
+    /// exe.with_tag(TaskTag(1), || {
+    ///     assert_eq!(exe.current_tag(), TaskTag(1));
+    ///     exe.spawn(async {}).detach();
+    /// });
+    /// assert_eq!(exe.current_tag(), TaskTag::NONE);
+    /// ```
+    pub fn with_tag<R>(&self, tag: TaskTag, f: impl FnOnce() -> R) -> R {
+        struct Restore<'a>(&'a Cell<TaskTag>, TaskTag);
+
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+
+        let _restore = Restore(&self.current_tag, self.current_tag.replace(tag));
+        f()
     }
 
     /// Check if there's still scheduled task that needs to be ran.

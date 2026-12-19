@@ -5,7 +5,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use compio_executor::{Executor, ExecutorConfig, JoinError, JoinHandle, Timer};
+use compio_executor::{Executor, ExecutorConfig, JoinError, JoinHandle, TaskTag, Timer};
 
 std::thread_local! {
     static EXE: Executor = Executor::new();
@@ -427,4 +427,77 @@ fn test_clear_with_spawn_on_drop() {
 
     exe.clear();
     assert_eq!(exe.num_alive_tasks(), 0);
+}
+
+#[test]
+fn test_tag_is_inherited_by_spawned_tasks() {
+    setup_log();
+
+    let exe = std::rc::Rc::new(Executor::new());
+    let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+
+    let task = {
+        let (exe2, seen) = (exe.clone(), seen.clone());
+        exe.with_tag(TaskTag(7), || {
+            exe.spawn(async move {
+                seen.borrow_mut().push(("parent", exe2.current_tag()));
+                let exe3 = exe2.clone();
+                let seen2 = seen.clone();
+                let child = exe2.spawn(async move {
+                    seen2.borrow_mut().push(("child", exe3.current_tag()));
+                    // A nested scope overrides the inherited tag.
+                    let seen3 = seen2.clone();
+                    let exe4 = exe3.clone();
+                    exe3.with_tag(TaskTag(9), || {
+                        exe3.spawn(async move {
+                            seen3.borrow_mut().push(("other", exe4.current_tag()));
+                        })
+                    })
+                    .await
+                    .unwrap();
+                    seen2.borrow_mut().push(("child", exe3.current_tag()));
+                });
+                child.await.unwrap();
+            })
+        })
+    };
+    let untagged = {
+        let (exe2, seen) = (exe.clone(), seen.clone());
+        exe.spawn(async move {
+            seen.borrow_mut().push(("untagged", exe2.current_tag()));
+        })
+    };
+    assert_eq!(exe.current_tag(), TaskTag::NONE);
+
+    let cx = &mut Context::from_waker(Waker::noop());
+    let mut task = pin!(task);
+    while task.as_mut().poll(cx).is_pending() {
+        exe.tick();
+        // The caller's tag is restored after every tick.
+        assert_eq!(exe.current_tag(), TaskTag::NONE);
+    }
+    drop(untagged);
+
+    let mut seen = seen.take();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            ("child", TaskTag(7)),
+            ("child", TaskTag(7)),
+            ("other", TaskTag(9)),
+            ("parent", TaskTag(7)),
+            ("untagged", TaskTag::NONE),
+        ]
+    );
+}
+
+#[test]
+fn test_with_tag_restores_on_unwind() {
+    let exe = Executor::new();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        exe.with_tag(TaskTag(3), || panic!("boom"))
+    }));
+    assert!(res.is_err());
+    assert_eq!(exe.current_tag(), TaskTag::NONE);
 }

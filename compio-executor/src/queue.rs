@@ -3,7 +3,7 @@ use std::{fmt::Debug, ptr::NonNull};
 use compio_send_wrapper::SendWrapper;
 use slotmap::new_key_type;
 
-use crate::{Shared, console::SpawnMeta, task::Task, util::assert_not_impl};
+use crate::{Shared, TaskTag, console::SpawnMeta, task::Task, util::assert_not_impl};
 
 new_key_type! { pub struct TaskId; }
 
@@ -46,6 +46,7 @@ struct Item {
     prev: Option<TaskId>,
     next: Option<TaskId>,
     task: Option<Task>,
+    tag: TaskTag,
     is_hot: bool,
 }
 
@@ -99,13 +100,14 @@ impl TaskQueue {
     }
 
     /// Unlink before polling so the task can immediately wake itself again.
-    pub fn pop_hot(&self) -> Option<(TaskId, Task)> {
+    pub fn pop_hot(&self) -> Option<(TaskId, Task, TaskTag)> {
         unsafe {
             self.with_inner(|inner| {
                 let key = inner.head?;
                 let item = &mut inner.map[key];
                 debug_assert!(item.is_hot && item.prev.is_none());
                 let task = item.task.take().expect("Task has already been taken");
+                let tag = item.tag;
                 item.is_hot = false;
                 inner.head = item.next.take();
                 if let Some(next) = inner.head {
@@ -113,7 +115,7 @@ impl TaskQueue {
                 } else {
                     inner.tail = None;
                 }
-                Some((key, task))
+                Some((key, task, tag))
             })
         }
     }
@@ -134,6 +136,7 @@ impl TaskQueue {
         tracker: SendWrapper<()>,
         future: F,
         meta: SpawnMeta,
+        tag: TaskTag,
     ) -> Task {
         unsafe {
             self.with_inner(|inner| {
@@ -145,6 +148,7 @@ impl TaskQueue {
                         prev: None,
                         next: None,
                         task: Some(ptr),
+                        tag,
                         is_hot: false,
                     }
                 });
