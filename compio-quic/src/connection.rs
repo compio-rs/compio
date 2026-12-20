@@ -206,39 +206,72 @@ impl ConnectionInner {
         let mut event_stream = self.events_rx.stream().ready_chunks(100);
         let mut send_buf = Some(Vec::with_capacity(self.state().conn.current_mtu() as usize));
         let mut transmit_fut = pin!(Fuse::terminated());
+        // Iterations in a row whose select found a branch ready without
+        // waiting.
+        let mut busy = 0;
 
         loop {
+            // The runtime only fires timers and completes I/O once the task
+            // yields to it, and this loop does not yield while a branch is
+            // ready. Incoming events can stay ready for as long as they keep
+            // arriving from outside (e.g. from an endpoint on another thread),
+            // so after a long busy streak, yield to let the runtime catch up.
+            if busy >= MAX_BUSY_ITERATIONS {
+                busy = 0;
+                compio_runtime::yield_now().await;
+            }
+
             // `select_biased!` polls the branches in this order, so the outcome
             // depends only on which sources are ready, not on a random pick.
-            // Incoming events come before the timer, so a packet that arrived
-            // in time is not preceded by a spurious timeout. The poller only
-            // reruns the loop body, which every branch does, so it goes last.
-            let mut state = select_biased! {
-                buf = transmit_fut => {
-                    // The following line is required to avoid "type annotations needed" error
-                    let mut buf: Vec<_> = buf;
-                    buf.clear();
-                    send_buf = Some(buf);
-                    self.state()
-                },
-                events = event_stream.select_next_some() => {
-                    let mut state = self.state();
-                    for event in events {
-                        match event {
-                            ConnectionEvent::Close(error_code, reason) => state.close(error_code, reason),
-                            ConnectionEvent::Proto(event) => state.conn.handle_event(event),
+            // Branches that fire once per change come first: a transmit
+            // completes once, and the timer fires once before the loop tail
+            // resets it to the next deadline. Incoming events can stay ready
+            // while fed from outside, so they come after them; the yield above
+            // lets the others become ready. The poller only reruns the loop
+            // body, which every branch does, so it goes last.
+            let mut waited = false;
+            let select = async {
+                select_biased! {
+                    buf = transmit_fut => {
+                        // The following line is required to avoid "type annotations needed" error
+                        let mut buf: Vec<_> = buf;
+                        buf.clear();
+                        send_buf = Some(buf);
+                        self.state()
+                    },
+                    _ = timer => {
+                        timer.reset(None);
+                        let mut state = self.state();
+                        state.conn.handle_timeout(crate::now());
+                        state
+                    },
+                    events = event_stream.select_next_some() => {
+                        let mut state = self.state();
+                        for event in events {
+                            match event {
+                                ConnectionEvent::Close(error_code, reason) => state.close(error_code, reason),
+                                ConnectionEvent::Proto(event) => state.conn.handle_event(event),
+                            }
                         }
-                    }
-                    state
-                },
-                _ = timer => {
-                    timer.reset(None);
-                    let mut state = self.state();
-                    state.conn.handle_timeout(crate::now());
-                    state
+                        state
+                    },
+                    _ = poller.select_next_some() => self.state(),
                 }
-                _ = poller.select_next_some() => self.state(),
             };
+            let mut state = {
+                let mut select = pin!(select);
+                future::poll_fn(|cx| {
+                    let poll = select.as_mut().poll(cx);
+                    waited |= poll.is_pending();
+                    poll
+                })
+                .await
+            };
+            if waited {
+                busy = 0;
+            } else {
+                busy += 1;
+            }
 
             if let Some(mut buf) = send_buf.take() {
                 let mtu = state.conn.current_mtu() as usize;
@@ -938,6 +971,15 @@ impl Drop for Connection {
     }
 }
 
+/// How many times in a row the connection driver may find a branch ready
+/// without waiting before it yields to the runtime.
+///
+/// Each iteration handles one transmit completion, one timeout, or one chunk of
+/// up to 100 incoming events, so 32 iterations bound the work between yields to
+/// a few thousand packets. Normal traffic usually runs out of ready work long
+/// before, so the yield costs little.
+const MAX_BUSY_ITERATIONS: usize = 32;
+
 struct Timer {
     deadline: Option<Instant>,
     fut: Fuse<LocalBoxFuture<'static, ()>>,
@@ -1332,5 +1374,75 @@ pub(crate) mod h3_impl {
         fn opener(&self) -> Self::OpenStreams {
             OpenStreams(self.clone())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use compio_buf::bytes::Bytes;
+    use futures_util::join;
+
+    use super::ConnectionEvent;
+    use crate::{ClientBuilder, Endpoint, ServerBuilder};
+
+    /// A backlog of incoming events must not hold back timers that are
+    /// already due.
+    ///
+    /// Without a yield the driver never sees an empty event queue here, which
+    /// is what happens when events keep arriving, e.g. from an endpoint driven
+    /// on another thread.
+    #[compio_macros::test]
+    async fn due_timer_runs_before_the_event_backlog_is_empty() {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = cert.der().clone();
+        let key = signing_key.serialize_der().try_into().unwrap();
+        let server_config = ServerBuilder::new_with_single_cert(vec![cert.clone()], key)
+            .unwrap()
+            .build();
+        let client_config = ClientBuilder::new_with_empty_roots()
+            .with_custom_certificate(cert)
+            .unwrap()
+            .with_no_crls()
+            .build();
+
+        let server = Endpoint::server("127.0.0.1:0", server_config)
+            .await
+            .unwrap();
+        let client = Endpoint::client("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let (_server_conn, conn) = join!(
+            async { server.wait_incoming().await.unwrap().await.unwrap() },
+            async {
+                client
+                    .connect(addr, "localhost", Some(client_config))
+                    .unwrap()
+                    .await
+                    .unwrap()
+            }
+        );
+
+        // Closing starts the closing period, which a timer ends. Let the
+        // driver run once, so it arms that timer while it is still ahead.
+        conn.close(0u32.into(), b"");
+        compio_runtime::time::sleep(Duration::from_millis(1)).await;
+        // Queue events that do nothing on a closed connection, and let the
+        // timer fall due before the driver runs again.
+        let inner = &conn.0;
+        let events = client.connection_events(inner.handle);
+        for _ in 0..10_000 {
+            events
+                .send(ConnectionEvent::Close(0u32.into(), Bytes::new()))
+                .unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(500));
+
+        conn.closed().await;
+        assert!(
+            !inner.events_rx.is_empty(),
+            "the due timer waited for the whole event backlog"
+        );
     }
 }

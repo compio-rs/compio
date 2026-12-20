@@ -649,3 +649,14 @@ impl Endpoint {
         self.inner.shutdown().await
     }
 }
+
+#[cfg(test)]
+impl Endpoint {
+    /// The sender of events to the connection with this handle.
+    pub(crate) fn connection_events(
+        &self,
+        handle: quinn_proto::ConnectionHandle,
+    ) -> Sender<crate::ConnectionEvent> {
+        self.inner.state.lock().connections[&handle].clone()
+    }
+}
