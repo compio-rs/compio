@@ -21,15 +21,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{
-    queue::{TaskId, TaskQueue},
-    task::Task,
-};
+use crate::queue::{TaskId, TaskQueue};
 
 pub mod console;
+#[cfg(compio_sim)]
 mod group;
+#[cfg(compio_sim)]
+mod hooks;
 mod join_handle;
 mod queue;
+#[cfg(compio_sim)]
 mod scheduler;
 mod task;
 mod util;
@@ -40,8 +41,10 @@ use compio_send_wrapper::SendWrapper;
 pub use compio_task::{JoinError, ResumeUnwind};
 pub use console::SpawnMeta;
 use crossbeam_queue::SegQueue;
+#[cfg(compio_sim)]
 pub use group::TaskGroup;
 pub use join_handle::JoinHandle;
+#[cfg(compio_sim)]
 pub use scheduler::{Scheduler, SchedulerFactory, TaskKey};
 use util::panic_guard;
 
@@ -127,12 +130,8 @@ pub struct Executor {
     poll_limit: Cell<u32>,
     tick_interval: Option<Duration>,
     timer: Timer,
-    current_group: Cell<TaskGroup>,
-    /// Whether killed tasks are being dropped, so that tasks spawned by their
-    /// destructors are killed as well.
-    reaping: Cell<bool>,
-    /// Whether `cancel_group` marked tasks that have not been dropped yet.
-    doomed: Cell<bool>,
+    #[cfg(compio_sim)]
+    hooks: hooks::Hooks,
 }
 
 /// Configuration for [`Executor`].
@@ -169,6 +168,11 @@ pub struct ExecutorConfig {
     /// `None`, which polls them in FIFO order.
     ///
     /// The factory is called once, when the executor is created.
+    ///
+    /// **Unstable**: only available with `RUSTFLAGS="--cfg compio_sim"`, and
+    /// may change in any release.
+    #[cfg(compio_sim)]
+    #[cfg_attr(docsrs, doc(cfg(compio_sim)))]
     pub scheduler: Option<SchedulerFactory>,
 }
 
@@ -180,6 +184,7 @@ impl Default for ExecutorConfig {
             tick_interval: None,
             timer: Timer::System,
             waker: None,
+            #[cfg(compio_sim)]
             scheduler: None,
         }
     }
@@ -227,10 +232,15 @@ impl Executor {
             waker: config.waker,
             sync: SegQueue::new(),
             pending: AtomicUsize::new(0),
-            queue: SendWrapper::new(TaskQueue::new(
-                config.local_queue_size,
-                config.scheduler.as_ref().map(SchedulerFactory::build),
-            )),
+            queue: SendWrapper::new({
+                #[allow(unused_mut)]
+                let mut queue = TaskQueue::new(config.local_queue_size);
+                #[cfg(compio_sim)]
+                if let Some(factory) = &config.scheduler {
+                    queue.set_scheduler(factory.build());
+                }
+                queue
+            }),
         }));
 
         let mut executor = Self {
@@ -239,9 +249,8 @@ impl Executor {
             poll_limit: Cell::default(),
             tick_interval: None,
             timer: config.timer,
-            current_group: Cell::new(TaskGroup::NONE),
-            reaping: Cell::new(false),
-            doomed: Cell::new(false),
+            #[cfg(compio_sim)]
+            hooks: hooks::Hooks::new(config.scheduler.is_some()),
         };
         executor.set_tick_interval(config.tick_interval);
         executor
@@ -261,8 +270,6 @@ impl Executor {
     }
 
     /// Spawn a future onto the executor.
-    ///
-    /// The task gets the [current group](Self::current_group).
     #[track_caller]
     pub fn spawn<F: Future + 'static>(&self, fut: F) -> JoinHandle<F::Output> {
         self.spawn_at(fut, SpawnMeta::capture())
@@ -281,21 +288,23 @@ impl Executor {
         let tracker = shared.queue.tracker();
         // SAFETY: The executor cannot be sent to another thread.
         let queue = unsafe { shared.queue.get_unchecked() };
+        #[cfg(not(compio_sim))]
+        let task = queue.insert(self.ptr, tracker, fut, meta);
+        #[cfg(compio_sim)]
         let task = queue.insert(
             self.ptr,
             tracker,
             fut,
             meta,
-            self.current_group.get(),
-            self.reaping.get(),
+            self.hooks.current_group.get(),
+            self.hooks.reaping.get(),
         );
 
         JoinHandle::new(task)
     }
 
     /// Append cross-thread wakes to the ready queue and poll tasks in FIFO
-    /// order, or in the order of the [scheduler](ExecutorConfig::scheduler),
-    /// up to [`max_polls_per_tick`](ExecutorConfig::max_polls_per_tick)
+    /// order up to [`max_polls_per_tick`](ExecutorConfig::max_polls_per_tick)
     /// times. A configured [tick interval](ExecutorConfig::tick_interval) can
     /// end the tick earlier.
     ///
@@ -303,26 +312,22 @@ impl Executor {
     pub fn tick(&self) -> bool {
         let queue = self.queue();
         self.shared().drain_sync(|id| queue.make_hot(id));
-        if self.doomed.get() {
+        #[cfg(compio_sim)]
+        if self.hooks.doomed.get() {
             self.reap(queue);
         }
 
         let limit = self.poll_limit.get();
-        // Each poll makes the group of the polled task current. Give the caller
-        // its own group back afterwards.
-        let outer = self.current_group.get();
-        let more = if let Some(target) = self.tick_interval {
-            let more = queue.has_hot();
-            if more {
-                self.run_adaptive(queue, limit, target);
+        if let Some(target) = self.tick_interval {
+            if !queue.has_hot() {
+                return false;
             }
-            more
-        } else {
-            self.run(queue, limit) == limit
-        };
-        self.current_group.set(outer);
+            self.run_adaptive(queue, limit, target);
+        } else if self.run(queue, limit) < limit {
+            return false;
+        }
 
-        more && queue.has_hot()
+        queue.has_hot()
     }
 
     fn run_adaptive(&self, queue: &TaskQueue, limit: u32, target: Duration) {
@@ -354,135 +359,46 @@ impl Executor {
     }
 
     fn run(&self, queue: &TaskQueue, limit: u32) -> u32 {
+        #[cfg(compio_sim)]
+        if self.hooks.on.get() {
+            return self.run_hooked(queue, limit);
+        }
         for polls in 0..limit {
-            let Some((id, task, group)) = queue.pop_hot() else {
+            let Some((id, task)) = queue.pop_hot() else {
                 return polls;
             };
-            self.current_group.set(group);
 
             // SAFETY: Only the owning executor polls this task. Completed
             // tasks are removed from the queue before they can be run again.
             let res = unsafe { task.run() };
 
+            #[cfg(compio_sim)]
+            if self.hooks.on.get() {
+                // The poll turned a hook on, and may have cancelled this task.
+                self.finish(queue, id, task, res.is_ready());
+                return polls + 1 + self.run_hooked(queue, limit - polls - 1);
+            }
             if res.is_ready() {
                 // SAFETY: The owning executor removes this task after its
                 // final poll and never calls `Task::drop` on it again.
                 unsafe { task.drop() };
                 queue.remove(id);
-            } else if let Some(task) = queue.reset(id, task) {
-                // The task was killed while it was being polled.
-                self.kill(task);
-            }
-
-            if self.doomed.get() {
-                self.reap(queue);
+            } else {
+                queue.reset(id, task);
             }
         }
 
         limit
     }
 
-    /// Drop the tasks marked by [`cancel_group`](Self::cancel_group).
-    #[cold]
-    fn reap(&self, queue: &TaskQueue) {
-        self.doomed.set(false);
-        loop {
-            let tasks = queue.take_doomed();
-            if tasks.is_empty() {
-                return;
-            }
-            for task in tasks {
-                self.kill(task);
-            }
-        }
-    }
-
-    /// Drop the future of a task that was removed from the queue, and wake its
-    /// `JoinHandle`.
-    #[cold]
-    fn kill(&self, task: Task) {
-        trace!(?task, "Killing task");
-        let reaping = self.reaping.replace(true);
-        // SAFETY: The task has been removed from the queue, so this is the
-        // only time the executor finalizes it.
-        unsafe { task.kill() };
-        self.reaping.set(reaping);
-    }
-
-    /// Cancels every task in `group`, and returns how many there are.
-    ///
-    /// This includes tasks waiting to be woken, and the calling task itself
-    /// if it is in the group. Their futures are not dropped right away but
-    /// before the executor polls anything else: when the current poll returns,
-    /// or at the start of the next [`tick`](Self::tick). Their [`JoinHandle`]s are
-    /// woken then and return [`JoinError::Cancelled`]. Tasks spawned by the
-    /// destructors of these futures are cancelled as well. Tasks spawned
-    /// afterwards are not affected, even in the same group.
-    ///
-    /// ```
-    /// use compio_executor::{Executor, TaskGroup};
-    ///
-    /// let exe = Executor::new();
-    /// let task = exe.with_group(TaskGroup(1), || exe.spawn(std::future::pending::<()>()));
-    /// exe.tick();
-    ///
-    /// assert_eq!(exe.cancel_group(TaskGroup(1)), 1);
-    /// exe.tick();
-    /// assert!(task.is_finished());
-    /// assert_eq!(exe.num_alive_tasks(), 0);
-    /// ```
-    pub fn cancel_group(&self, group: TaskGroup) -> usize {
-        let count = self.queue().doom_group(group);
-        if count != 0 {
-            self.doomed.set(true);
-            if let Some(waker) = &self.shared().waker {
-                // Get a driver that is waiting for I/O to tick again.
-                waker.wake_by_ref();
-            }
-        }
-        count
-    }
-
-    /// Returns the group that a task spawned now gets.
-    ///
-    /// This is the group of the task being polled, inside
-    /// [`with_group`](Self::with_group) the group passed to it, and
-    /// [`TaskGroup::NONE`] otherwise.
-    pub fn current_group(&self) -> TaskGroup {
-        self.current_group.get()
-    }
-
-    /// Runs `f` with `group` as the [current group](Self::current_group), so
-    /// that the tasks it spawns, and in turn the tasks those spawn, join
-    /// `group`.
-    ///
-    /// ```
-    /// use compio_executor::{Executor, TaskGroup};
-    ///
-    /// let exe = Executor::new();
-    /// exe.with_group(TaskGroup(1), || {
-    ///     assert_eq!(exe.current_group(), TaskGroup(1));
-    ///     exe.spawn(async {}).detach();
-    /// });
-    /// assert_eq!(exe.current_group(), TaskGroup::NONE);
-    /// ```
-    pub fn with_group<R>(&self, group: TaskGroup, f: impl FnOnce() -> R) -> R {
-        struct Restore<'a>(&'a Cell<TaskGroup>, TaskGroup);
-
-        impl Drop for Restore<'_> {
-            fn drop(&mut self) {
-                self.0.set(self.1);
-            }
-        }
-
-        let _restore = Restore(&self.current_group, self.current_group.replace(group));
-        f()
-    }
-
     /// Check if there's still scheduled task that needs to be ran.
     #[doc(hidden)]
     pub fn has_task(&self) -> bool {
-        self.doomed.get() || self.queue().has_hot()
+        #[cfg(compio_sim)]
+        if self.hooks.doomed.get() {
+            return true;
+        }
+        self.queue().has_hot()
     }
 
     /// Returns the number of alive tasks in the executor.

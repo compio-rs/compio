@@ -7,11 +7,17 @@ use slotmap::{Key, KeyData};
 
 use crate::queue::TaskId;
 
-/// The identity of a live task within one executor.
+/// An opaque identity of a live task within one executor.
 ///
-/// A key is never reused for another task of the same executor. Keys are
-/// allocated deterministically: the same sequence of spawns and completions
-/// produces the same keys.
+/// Keys are deterministic: the same program with the same inputs, polled in
+/// the same order, gets the same keys. A key is not reused for another task
+/// of the same executor while the first one is alive. Nothing else about the
+/// value is guaranteed; [`as_u64`](Self::as_u64) is meant for logging and as
+/// a map key.
+///
+/// **Unstable**: only available with `RUSTFLAGS="--cfg compio_sim"`, and may
+/// change in any release.
+#[cfg_attr(docsrs, doc(cfg(compio_sim)))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TaskKey(u64);
 
@@ -44,7 +50,11 @@ impl From<TaskKey> for TaskId {
 ///
 /// The methods are called while the executor is updating its task queue. They
 /// must not spawn, wake or cancel tasks, or otherwise call back into the
-/// executor.
+/// executor; debug builds panic if they do.
+///
+/// **Unstable**: only available with `RUSTFLAGS="--cfg compio_sim"`, and may
+/// change in any release.
+#[cfg_attr(docsrs, doc(cfg(compio_sim)))]
 pub trait Scheduler: 'static {
     /// The task `key` became runnable: it was spawned, or woken while not
     /// queued.
@@ -71,6 +81,10 @@ pub trait Scheduler: 'static {
 /// A factory rather than a scheduler, because a configuration can be cloned
 /// and used to build executors on several threads, each of which needs its
 /// own scheduler.
+///
+/// **Unstable**: only available with `RUSTFLAGS="--cfg compio_sim"`, and may
+/// change in any release.
+#[cfg_attr(docsrs, doc(cfg(compio_sim)))]
 #[derive(Clone)]
 pub struct SchedulerFactory(Arc<dyn Fn() -> Box<dyn Scheduler> + Send + Sync>);
 

@@ -89,3 +89,6 @@ required-features = ["time"]
 [[test]]
 name = "panic"
 required-features = ["time"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compio_sim)'] }

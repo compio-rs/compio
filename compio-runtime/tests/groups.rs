@@ -1,3 +1,6 @@
+//! Task groups and the scheduler hook, only with `--cfg compio_sim`.
+#![cfg(compio_sim)]
+
 use std::{
     cell::{Cell, RefCell},
     future::poll_fn,
@@ -84,16 +87,16 @@ fn cancel_group_kills_parked_tasks() {
                 })
             })
         };
+        // Another group, which must keep running.
+        let (tx, rx) = oneshot::channel::<u32>();
         let survivor = rt.with_group(TaskGroup(2), || {
-            compio_runtime::spawn(async {
-                compio_runtime::time::sleep(Duration::from_millis(1)).await;
-                7
-            })
+            compio_runtime::spawn(async move { rx.await.unwrap() })
         });
         compio_runtime::time::sleep(Duration::from_millis(10)).await;
-        assert_eq!(rt.num_alive_tasks(), 2);
+        assert_eq!(rt.num_alive_tasks(), 3);
 
         assert_eq!(rt.cancel_group(TaskGroup(1)), 2);
+        tx.send(7).unwrap();
         // The block_on future waits for the killed task; the runtime must not
         // sleep on the hour-long timers to get there.
         assert!(matches!(main.await, Err(JoinError::Cancelled)));

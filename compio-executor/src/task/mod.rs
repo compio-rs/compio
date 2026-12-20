@@ -365,6 +365,7 @@ impl Task {
         trace!("Completed");
     }
 
+    #[cfg(compio_sim)]
     /// Drop the future like [`drop`](Self::drop), but wake the `JoinHandle`
     /// instead of dropping its waker, so that it observes the cancellation.
     ///

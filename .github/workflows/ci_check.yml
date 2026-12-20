@@ -33,6 +33,7 @@ jobs:
         shell: bash
         run: |
           cargo clippy --all-features --all-targets -- -Dwarnings
+          RUSTFLAGS="--cfg compio_sim" cargo clippy -p compio-driver -p compio-executor -p compio-runtime --all-features --all-targets -- -Dwarnings
       - name: Check Docs
         run: |
           cargo doc --workspace --all-features --no-deps

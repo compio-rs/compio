@@ -5,10 +5,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use compio_executor::{
-    Executor, ExecutorConfig, JoinError, JoinHandle, Scheduler, SchedulerFactory, TaskGroup,
-    TaskKey, Timer,
-};
+use compio_executor::{Executor, ExecutorConfig, JoinError, JoinHandle, Timer};
 
 std::thread_local! {
     static EXE: Executor = Executor::new();
@@ -432,597 +429,607 @@ fn test_clear_with_spawn_on_drop() {
     assert_eq!(exe.num_alive_tasks(), 0);
 }
 
-#[test]
-fn test_group_is_inherited_by_spawned_tasks() {
-    setup_log();
+/// Task groups and the scheduler hook, only with `--cfg compio_sim`.
+#[cfg(compio_sim)]
+mod hooks {
+    use compio_executor::{Scheduler, SchedulerFactory, TaskGroup, TaskKey};
 
-    let exe = std::rc::Rc::new(Executor::new());
-    let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+    use super::*;
 
-    let task = {
-        let (exe2, seen) = (exe.clone(), seen.clone());
-        exe.with_group(TaskGroup(7), || {
-            exe.spawn(async move {
-                seen.borrow_mut().push(("parent", exe2.current_group()));
-                let exe3 = exe2.clone();
-                let seen2 = seen.clone();
-                let child = exe2.spawn(async move {
-                    seen2.borrow_mut().push(("child", exe3.current_group()));
-                    // A nested scope overrides the inherited group.
-                    let seen3 = seen2.clone();
-                    let exe4 = exe3.clone();
-                    exe3.with_group(TaskGroup(9), || {
-                        exe3.spawn(async move {
-                            seen3.borrow_mut().push(("other", exe4.current_group()));
+    #[test]
+    fn test_group_is_inherited_by_spawned_tasks() {
+        setup_log();
+
+        let exe = std::rc::Rc::new(Executor::new());
+        let seen = std::rc::Rc::new(RefCell::new(Vec::new()));
+
+        let task = {
+            let (exe2, seen) = (exe.clone(), seen.clone());
+            exe.with_group(TaskGroup(7), || {
+                exe.spawn(async move {
+                    seen.borrow_mut().push(("parent", exe2.current_group()));
+                    let exe3 = exe2.clone();
+                    let seen2 = seen.clone();
+                    let child = exe2.spawn(async move {
+                        seen2.borrow_mut().push(("child", exe3.current_group()));
+                        // A nested scope overrides the inherited group.
+                        let seen3 = seen2.clone();
+                        let exe4 = exe3.clone();
+                        exe3.with_group(TaskGroup(9), || {
+                            exe3.spawn(async move {
+                                seen3.borrow_mut().push(("other", exe4.current_group()));
+                            })
                         })
-                    })
-                    .await
-                    .unwrap();
-                    seen2.borrow_mut().push(("child", exe3.current_group()));
-                });
-                child.await.unwrap();
-            })
-        })
-    };
-    let ungrouped = {
-        let (exe2, seen) = (exe.clone(), seen.clone());
-        exe.spawn(async move {
-            seen.borrow_mut().push(("ungrouped", exe2.current_group()));
-        })
-    };
-    assert_eq!(exe.current_group(), TaskGroup::NONE);
-
-    let cx = &mut Context::from_waker(Waker::noop());
-    let mut task = pin!(task);
-    while task.as_mut().poll(cx).is_pending() {
-        exe.tick();
-        // The caller's group is restored after every tick.
-        assert_eq!(exe.current_group(), TaskGroup::NONE);
-    }
-    drop(ungrouped);
-
-    let mut seen = seen.take();
-    seen.sort();
-    assert_eq!(
-        seen,
-        [
-            ("child", TaskGroup(7)),
-            ("child", TaskGroup(7)),
-            ("other", TaskGroup(9)),
-            ("parent", TaskGroup(7)),
-            ("ungrouped", TaskGroup::NONE),
-        ]
-    );
-}
-
-#[test]
-fn test_with_group_restores_on_unwind() {
-    let exe = Executor::new();
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        exe.with_group(TaskGroup(3), || panic!("boom"))
-    }));
-    assert!(res.is_err());
-    assert_eq!(exe.current_group(), TaskGroup::NONE);
-}
-
-/// Sets a flag when dropped.
-struct DropFlag(std::rc::Rc<Cell<bool>>);
-
-impl Drop for DropFlag {
-    fn drop(&mut self) {
-        self.0.set(true);
-    }
-}
-
-#[test]
-fn test_cancel_group_drops_only_that_group() {
-    setup_log();
-
-    let exe = std::rc::Rc::new(Executor::new());
-    let parked_dropped = std::rc::Rc::new(Cell::new(false));
-    let queued_dropped = std::rc::Rc::new(Cell::new(false));
-
-    let (parked, queued, child) = exe.with_group(TaskGroup(1), || {
-        let guard = DropFlag(parked_dropped.clone());
-        let parked = exe.spawn(async move {
-            let _guard = guard;
-            std::future::pending::<()>().await
-        });
-        let guard = DropFlag(queued_dropped.clone());
-        let queued = exe.spawn(async move {
-            let _guard = guard;
-            loop {
-                yield_now().await;
-            }
-        });
-        // Spawned from inside a grouped task, so it inherits the group.
-        let inner = exe.clone();
-        let child =
-            exe.spawn(async move { inner.spawn(std::future::pending::<()>()).await.unwrap_err() });
-        (parked, queued, child)
-    });
-    let other = exe.with_group(TaskGroup(2), || {
-        exe.spawn(async {
-            loop {
-                yield_now().await;
-            }
-        })
-    });
-    // Waits for a killed task from outside the group.
-    let waiter = exe.spawn(async move { parked.await.unwrap_err() });
-
-    exe.tick();
-    assert_eq!(exe.num_alive_tasks(), 6);
-    assert!(!parked_dropped.get() && !queued_dropped.get());
-
-    assert_eq!(exe.cancel_group(TaskGroup(1)), 4);
-    // Cancelling twice marks nothing new.
-    assert_eq!(exe.cancel_group(TaskGroup(1)), 0);
-    // Deferred until the executor runs again.
-    assert!(!parked_dropped.get());
-    assert!(exe.has_task());
-
-    exe.tick();
-    assert!(parked_dropped.get() && queued_dropped.get());
-    assert!(queued.is_finished() && child.is_finished());
-    assert!(!other.is_finished());
-    // The waiter was woken and saw the cancellation.
-    assert!(waiter.is_finished());
-    assert!(matches!(
-        block_on_local(&exe, waiter),
-        Ok(JoinError::Cancelled)
-    ));
-    assert!(matches!(
-        block_on_local(&exe, queued),
-        Err(JoinError::Cancelled)
-    ));
-    assert_eq!(exe.num_alive_tasks(), 1);
-    drop(other);
-    exe.tick();
-    assert_eq!(exe.num_alive_tasks(), 0);
-}
-
-fn block_on_local<F: Future>(exe: &Executor, f: F) -> F::Output {
-    let cx = &mut Context::from_waker(Waker::noop());
-    let mut f = pin!(f);
-    loop {
-        if let Poll::Ready(res) = f.as_mut().poll(cx) {
-            return res;
-        }
-        exe.tick();
-    }
-}
-
-#[test]
-fn test_cancel_group_from_inside_the_task() {
-    setup_log();
-
-    let exe = std::rc::Rc::new(Executor::new());
-    let after = std::rc::Rc::new(Cell::new(false));
-
-    // A task that kills its own group is dropped once its poll returns.
-    let suicide = {
-        let (inner, after) = (exe.clone(), after.clone());
-        exe.with_group(TaskGroup(1), || {
-            exe.spawn(async move {
-                assert_eq!(inner.cancel_group(TaskGroup(1)), 1);
-                yield_now().await;
-                after.set(true);
-            })
-        })
-    };
-    // A task that kills its own group and completes in the same poll completes.
-    let finisher = {
-        let inner = exe.clone();
-        exe.with_group(TaskGroup(2), || {
-            exe.spawn(async move {
-                inner.cancel_group(TaskGroup(2));
-                42
-            })
-        })
-    };
-
-    exe.tick();
-    exe.tick();
-    assert!(!after.get());
-    assert!(matches!(
-        block_on_local(&exe, suicide),
-        Err(JoinError::Cancelled)
-    ));
-    assert!(matches!(block_on_local(&exe, finisher), Ok(42)));
-    assert_eq!(exe.num_alive_tasks(), 0);
-}
-
-#[test]
-fn test_cancel_group_kills_tasks_spawned_by_destructors() {
-    setup_log();
-
-    struct SpawnOnDrop(std::rc::Rc<Executor>, std::rc::Rc<Cell<bool>>);
-
-    impl Drop for SpawnOnDrop {
-        fn drop(&mut self) {
-            let ran = self.1.clone();
-            self.0
-                .spawn(async move {
-                    ran.set(true);
+                        .await
+                        .unwrap();
+                        seen2.borrow_mut().push(("child", exe3.current_group()));
+                    });
+                    child.await.unwrap();
                 })
-                .detach();
-        }
-    }
+            })
+        };
+        let ungrouped = {
+            let (exe2, seen) = (exe.clone(), seen.clone());
+            exe.spawn(async move {
+                seen.borrow_mut().push(("ungrouped", exe2.current_group()));
+            })
+        };
+        assert_eq!(exe.current_group(), TaskGroup::NONE);
 
-    let exe = std::rc::Rc::new(Executor::new());
-    let ran = std::rc::Rc::new(Cell::new(false));
-    let guard = SpawnOnDrop(exe.clone(), ran.clone());
-    exe.with_group(TaskGroup(1), || {
-        exe.spawn(async move {
-            let _guard = guard;
-            std::future::pending::<()>().await
-        })
-        .detach()
-    });
-    exe.tick();
-
-    exe.cancel_group(TaskGroup(1));
-    exe.tick();
-    exe.tick();
-    assert!(!ran.get());
-    assert_eq!(exe.num_alive_tasks(), 0);
-}
-
-#[test]
-fn test_cancel_group_wakes_the_driver() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-
-    struct Count(AtomicUsize);
-
-    impl std::task::Wake for Count {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    let count = Arc::new(Count(AtomicUsize::new(0)));
-    let exe = Executor::with_config(ExecutorConfig {
-        waker: Some(Waker::from(count.clone())),
-        ..Default::default()
-    });
-    let task = exe.with_group(TaskGroup(1), || exe.spawn(std::future::pending::<()>()));
-    exe.tick();
-    let before = count.0.load(Ordering::Relaxed);
-
-    assert_eq!(exe.cancel_group(TaskGroup(2)), 0);
-    assert_eq!(count.0.load(Ordering::Relaxed), before);
-    assert_eq!(exe.cancel_group(TaskGroup(1)), 1);
-    assert_eq!(count.0.load(Ordering::Relaxed), before + 1);
-    exe.tick();
-    assert!(task.is_finished());
-}
-
-#[test]
-fn test_cancel_group_with_waker_on_another_thread() {
-    setup_log();
-
-    let exe = Executor::new();
-    let (tx, rx) = std::sync::mpsc::channel::<Waker>();
-    let task = exe.with_group(TaskGroup(1), || {
-        exe.spawn(std::future::poll_fn(move |cx| {
-            tx.send(cx.waker().clone()).unwrap();
-            Poll::<()>::Pending
-        }))
-    });
-    exe.tick();
-    let waker = rx.recv().unwrap();
-
-    exe.cancel_group(TaskGroup(1));
-    exe.tick();
-    assert_eq!(exe.num_alive_tasks(), 0);
-
-    // Waking a killed task from elsewhere does nothing; the join handle can be
-    // awaited on another thread too.
-    std::thread::spawn(move || {
-        waker.wake();
         let cx = &mut Context::from_waker(Waker::noop());
         let mut task = pin!(task);
-        assert!(matches!(
-            task.as_mut().poll(cx),
-            Poll::Ready(Err(JoinError::Cancelled))
-        ));
-    })
-    .join()
-    .unwrap();
-    assert!(!exe.tick());
-}
-
-type SchedLog = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, TaskKey)>>>;
-
-/// Polls the most recently scheduled task first, and records what it sees.
-#[derive(Default)]
-struct Lifo {
-    stack: Vec<TaskKey>,
-    log: SchedLog,
-}
-
-impl Scheduler for Lifo {
-    fn schedule(&mut self, key: TaskKey) {
-        self.log.lock().unwrap().push(("schedule", key));
-        self.stack.push(key);
-    }
-
-    fn next(&mut self) -> Option<TaskKey> {
-        self.stack.pop()
-    }
-
-    fn remove(&mut self, key: TaskKey) {
-        self.log.lock().unwrap().push(("remove", key));
-    }
-}
-
-fn lifo_executor() -> (std::rc::Rc<Executor>, SchedLog) {
-    let log: SchedLog = std::sync::Arc::default();
-    let factory_log = std::sync::Arc::clone(&log);
-    let exe = Executor::with_config(ExecutorConfig {
-        scheduler: Some(SchedulerFactory::new(move || {
-            Box::new(Lifo {
-                stack: Vec::new(),
-                log: factory_log.clone(),
-            })
-        })),
-        ..Default::default()
-    });
-    (std::rc::Rc::new(exe), log)
-}
-
-#[test]
-fn test_scheduler_order_is_honoured() {
-    setup_log();
-
-    let (exe, log) = lifo_executor();
-    let order = std::rc::Rc::new(RefCell::new(Vec::new()));
-    let mut handles = Vec::new();
-    for i in 0..3u64 {
-        let order = order.clone();
-        handles.push(exe.with_group(TaskGroup(i + 1), || {
-            exe.spawn(async move {
-                order.borrow_mut().push((i, 0));
-                yield_now().await;
-                order.borrow_mut().push((i, 1));
-            })
-        }));
-    }
-
-    // LIFO: the last spawned task runs first, and a task that wakes itself
-    // runs again before the others.
-    while exe.tick() {}
-    assert_eq!(
-        *order.borrow(),
-        [(2, 0), (2, 1), (1, 0), (1, 1), (0, 0), (0, 1)]
-    );
-    assert!(handles.iter().all(|h| h.is_finished()));
-    assert_eq!(exe.num_alive_tasks(), 0);
-
-    // Every runnable task was handed to the scheduler, and every task was
-    // removed once finished.
-    let log = log.lock().unwrap();
-    let scheduled = log.iter().filter(|e| e.0 == "schedule").count();
-    let removed = log.iter().filter(|e| e.0 == "remove").count();
-    assert_eq!(scheduled, 6);
-    assert_eq!(removed, 3);
-}
-
-#[test]
-fn test_scheduler_skips_tasks_that_left() {
-    setup_log();
-
-    let (exe, _log) = lifo_executor();
-    let ran = std::rc::Rc::new(Cell::new(0));
-
-    let first = {
-        let ran = ran.clone();
-        exe.spawn(async move { ran.set(ran.get() + 1) })
-    };
-    // Queued but killed and cancelled before it ever runs.
-    let killed = exe.with_group(TaskGroup(1), || {
-        let ran = ran.clone();
-        exe.spawn(async move { ran.set(ran.get() + 10) })
-    });
-    let dropped = {
-        let ran = ran.clone();
-        exe.spawn(async move { ran.set(ran.get() + 100) })
-    };
-    drop(dropped);
-    exe.cancel_group(TaskGroup(1));
-    assert!(exe.has_task());
-
-    while exe.tick() {}
-    assert_eq!(ran.get(), 1);
-    assert!(first.is_finished() && killed.is_finished());
-    assert_eq!(exe.num_alive_tasks(), 0);
-    assert!(!exe.has_task());
-}
-
-#[test]
-fn test_scheduler_with_cross_thread_wake() {
-    setup_log();
-
-    let (exe, log) = lifo_executor();
-    let (tx, rx) = std::sync::mpsc::channel::<Waker>();
-    let mut sent = false;
-    let task = exe.spawn(std::future::poll_fn(move |cx| {
-        if sent {
-            Poll::Ready(())
-        } else {
-            sent = true;
-            tx.send(cx.waker().clone()).unwrap();
-            Poll::Pending
+        while task.as_mut().poll(cx).is_pending() {
+            exe.tick();
+            // The caller's group is restored after every tick.
+            assert_eq!(exe.current_group(), TaskGroup::NONE);
         }
-    }));
-    exe.tick();
-    std::thread::spawn(move || rx.recv().unwrap().wake())
+        drop(ungrouped);
+
+        let mut seen = seen.take();
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                ("child", TaskGroup(7)),
+                ("child", TaskGroup(7)),
+                ("other", TaskGroup(9)),
+                ("parent", TaskGroup(7)),
+                ("ungrouped", TaskGroup::NONE),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_with_group_restores_on_unwind() {
+        let exe = Executor::new();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            exe.with_group(TaskGroup(3), || panic!("boom"))
+        }));
+        assert!(res.is_err());
+        assert_eq!(exe.current_group(), TaskGroup::NONE);
+    }
+
+    /// Sets a flag when dropped.
+    struct DropFlag(std::rc::Rc<Cell<bool>>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    #[test]
+    fn test_cancel_group_drops_only_that_group() {
+        setup_log();
+
+        let exe = std::rc::Rc::new(Executor::new());
+        let parked_dropped = std::rc::Rc::new(Cell::new(false));
+        let queued_dropped = std::rc::Rc::new(Cell::new(false));
+
+        let (parked, queued, child) = exe.with_group(TaskGroup(1), || {
+            let guard = DropFlag(parked_dropped.clone());
+            let parked = exe.spawn(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await
+            });
+            let guard = DropFlag(queued_dropped.clone());
+            let queued = exe.spawn(async move {
+                let _guard = guard;
+                loop {
+                    yield_now().await;
+                }
+            });
+            // Spawned from inside a grouped task, so it inherits the group.
+            let inner = exe.clone();
+            let child = exe
+                .spawn(async move { inner.spawn(std::future::pending::<()>()).await.unwrap_err() });
+            (parked, queued, child)
+        });
+        let other = exe.with_group(TaskGroup(2), || {
+            exe.spawn(async {
+                loop {
+                    yield_now().await;
+                }
+            })
+        });
+        // Waits for a killed task from outside the group.
+        let waiter = exe.spawn(async move { parked.await.unwrap_err() });
+
+        exe.tick();
+        assert_eq!(exe.num_alive_tasks(), 6);
+        assert!(!parked_dropped.get() && !queued_dropped.get());
+
+        assert_eq!(exe.cancel_group(TaskGroup(1)), 4);
+        // Cancelling twice marks nothing new.
+        assert_eq!(exe.cancel_group(TaskGroup(1)), 0);
+        // Deferred until the executor runs again.
+        assert!(!parked_dropped.get());
+        assert!(exe.has_task());
+
+        exe.tick();
+        assert!(parked_dropped.get() && queued_dropped.get());
+        assert!(queued.is_finished() && child.is_finished());
+        assert!(!other.is_finished());
+        // The waiter was woken and saw the cancellation.
+        assert!(waiter.is_finished());
+        assert!(matches!(
+            block_on_local(&exe, waiter),
+            Ok(JoinError::Cancelled)
+        ));
+        assert!(matches!(
+            block_on_local(&exe, queued),
+            Err(JoinError::Cancelled)
+        ));
+        assert_eq!(exe.num_alive_tasks(), 1);
+        drop(other);
+        exe.tick();
+        assert_eq!(exe.num_alive_tasks(), 0);
+    }
+
+    fn block_on_local<F: Future>(exe: &Executor, f: F) -> F::Output {
+        let cx = &mut Context::from_waker(Waker::noop());
+        let mut f = pin!(f);
+        loop {
+            if let Poll::Ready(res) = f.as_mut().poll(cx) {
+                return res;
+            }
+            exe.tick();
+        }
+    }
+
+    #[test]
+    fn test_cancel_group_from_inside_the_task() {
+        setup_log();
+
+        let exe = std::rc::Rc::new(Executor::new());
+        let after = std::rc::Rc::new(Cell::new(false));
+
+        // A task that kills its own group is dropped once its poll returns.
+        let suicide = {
+            let (inner, after) = (exe.clone(), after.clone());
+            exe.with_group(TaskGroup(1), || {
+                exe.spawn(async move {
+                    assert_eq!(inner.cancel_group(TaskGroup(1)), 1);
+                    yield_now().await;
+                    after.set(true);
+                })
+            })
+        };
+        // A task that kills its own group and completes in the same poll
+        // completes.
+        let finisher = {
+            let inner = exe.clone();
+            exe.with_group(TaskGroup(2), || {
+                exe.spawn(async move {
+                    inner.cancel_group(TaskGroup(2));
+                    42
+                })
+            })
+        };
+
+        exe.tick();
+        exe.tick();
+        assert!(!after.get());
+        assert!(matches!(
+            block_on_local(&exe, suicide),
+            Err(JoinError::Cancelled)
+        ));
+        assert!(matches!(block_on_local(&exe, finisher), Ok(42)));
+        assert_eq!(exe.num_alive_tasks(), 0);
+    }
+
+    #[test]
+    fn test_cancel_group_kills_tasks_spawned_by_destructors() {
+        setup_log();
+
+        struct SpawnOnDrop(std::rc::Rc<Executor>, std::rc::Rc<Cell<bool>>);
+
+        impl Drop for SpawnOnDrop {
+            fn drop(&mut self) {
+                let ran = self.1.clone();
+                self.0
+                    .spawn(async move {
+                        ran.set(true);
+                    })
+                    .detach();
+            }
+        }
+
+        let exe = std::rc::Rc::new(Executor::new());
+        let ran = std::rc::Rc::new(Cell::new(false));
+        let guard = SpawnOnDrop(exe.clone(), ran.clone());
+        exe.with_group(TaskGroup(1), || {
+            exe.spawn(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await
+            })
+            .detach()
+        });
+        exe.tick();
+
+        exe.cancel_group(TaskGroup(1));
+        exe.tick();
+        exe.tick();
+        assert!(!ran.get());
+        assert_eq!(exe.num_alive_tasks(), 0);
+    }
+
+    #[test]
+    fn test_cancel_group_wakes_the_driver() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct Count(AtomicUsize);
+
+        impl std::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let exe = Executor::with_config(ExecutorConfig {
+            waker: Some(Waker::from(count.clone())),
+            ..Default::default()
+        });
+        let task = exe.with_group(TaskGroup(1), || exe.spawn(std::future::pending::<()>()));
+        exe.tick();
+        let before = count.0.load(Ordering::Relaxed);
+
+        assert_eq!(exe.cancel_group(TaskGroup(2)), 0);
+        assert_eq!(count.0.load(Ordering::Relaxed), before);
+        assert_eq!(exe.cancel_group(TaskGroup(1)), 1);
+        assert_eq!(count.0.load(Ordering::Relaxed), before + 1);
+        exe.tick();
+        assert!(task.is_finished());
+    }
+
+    #[test]
+    fn test_cancel_group_with_waker_on_another_thread() {
+        setup_log();
+
+        let exe = Executor::new();
+        let (tx, rx) = std::sync::mpsc::channel::<Waker>();
+        let task = exe.with_group(TaskGroup(1), || {
+            exe.spawn(std::future::poll_fn(move |cx| {
+                tx.send(cx.waker().clone()).unwrap();
+                Poll::<()>::Pending
+            }))
+        });
+        exe.tick();
+        let waker = rx.recv().unwrap();
+
+        exe.cancel_group(TaskGroup(1));
+        exe.tick();
+        assert_eq!(exe.num_alive_tasks(), 0);
+
+        // Waking a killed task from elsewhere does nothing; the join handle can
+        // be awaited on another thread too.
+        std::thread::spawn(move || {
+            waker.wake();
+            let cx = &mut Context::from_waker(Waker::noop());
+            let mut task = pin!(task);
+            assert!(matches!(
+                task.as_mut().poll(cx),
+                Poll::Ready(Err(JoinError::Cancelled))
+            ));
+        })
         .join()
         .unwrap();
-    // The remote wake is drained into the scheduler on the next tick.
-    exe.tick();
-    assert!(task.is_finished());
-    let scheduled = log
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|e| e.0 == "schedule")
-        .count();
-    assert_eq!(scheduled, 2);
-}
+        assert!(!exe.tick());
+    }
 
-/// Polls a random runnable task, chosen by a small seeded PRNG (xorshift64*).
-///
-/// This is the kind of scheduler a deterministic simulation installs: the
-/// order looks random, but the same seed always gives the same order.
-struct Seeded {
-    state: u64,
-    runnable: Vec<TaskKey>,
-}
+    type SchedLog = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, TaskKey)>>>;
 
-impl Seeded {
-    fn new(seed: u64) -> Self {
-        Self {
-            // xorshift must not start from zero.
-            state: seed | 1,
-            runnable: Vec::new(),
+    /// Polls the most recently scheduled task first, and records what it sees.
+    #[derive(Default)]
+    struct Lifo {
+        stack: Vec<TaskKey>,
+        log: SchedLog,
+    }
+
+    impl Scheduler for Lifo {
+        fn schedule(&mut self, key: TaskKey) {
+            self.log.lock().unwrap().push(("schedule", key));
+            self.stack.push(key);
+        }
+
+        fn next(&mut self) -> Option<TaskKey> {
+            self.stack.pop()
+        }
+
+        fn remove(&mut self, key: TaskKey) {
+            self.log.lock().unwrap().push(("remove", key));
         }
     }
 
-    fn next_u64(&mut self) -> u64 {
-        self.state ^= self.state >> 12;
-        self.state ^= self.state << 25;
-        self.state ^= self.state >> 27;
-        self.state.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-}
-
-impl Scheduler for Seeded {
-    fn schedule(&mut self, key: TaskKey) {
-        self.runnable.push(key);
-    }
-
-    fn next(&mut self) -> Option<TaskKey> {
-        if self.runnable.is_empty() {
-            return None;
-        }
-        let i = (self.next_u64() % self.runnable.len() as u64) as usize;
-        Some(self.runnable.swap_remove(i))
-    }
-
-    fn remove(&mut self, key: TaskKey) {
-        self.runnable.retain(|k| *k != key);
-    }
-}
-
-fn seeded_executor(seed: u64) -> Executor {
-    Executor::with_config(ExecutorConfig {
-        scheduler: Some(SchedulerFactory::new(move || Box::new(Seeded::new(seed)))),
-        ..Default::default()
-    })
-}
-
-/// Runs four groups, each with two tasks that yield a few times,
-/// and returns the order in which the steps ran.
-fn seeded_run(seed: u64) -> Vec<(u64, u64, u64)> {
-    let exe = seeded_executor(seed);
-    let order = std::rc::Rc::new(RefCell::new(Vec::new()));
-    for group in 0..4u64 {
-        exe.with_group(TaskGroup(group + 1), || {
-            for task in 0..2u64 {
-                let order = order.clone();
-                exe.spawn(async move {
-                    for step in 0..3u64 {
-                        order.borrow_mut().push((group, task, step));
-                        yield_now().await;
-                    }
+    fn lifo_executor() -> (std::rc::Rc<Executor>, SchedLog) {
+        let log: SchedLog = std::sync::Arc::default();
+        let factory_log = std::sync::Arc::clone(&log);
+        let exe = Executor::with_config(ExecutorConfig {
+            scheduler: Some(SchedulerFactory::new(move || {
+                Box::new(Lifo {
+                    stack: Vec::new(),
+                    log: factory_log.clone(),
                 })
-                .detach();
-            }
+            })),
+            ..Default::default()
         });
+        (std::rc::Rc::new(exe), log)
     }
-    while exe.tick() {}
-    assert_eq!(exe.num_alive_tasks(), 0);
-    order.take()
-}
 
-#[test]
-fn test_seeded_scheduler_is_reproducible() {
-    setup_log();
+    #[test]
+    fn test_scheduler_order_is_honoured() {
+        setup_log();
 
-    let first = seeded_run(42);
-    assert_eq!(first.len(), 4 * 2 * 3);
-    // The same seed gives the same interleaving, run after run.
-    assert_eq!(first, seeded_run(42));
-    // Another seed gives another interleaving, which is what lets a
-    // simulation explore orders.
-    assert_ne!(first, seeded_run(7));
-    // Each task still runs its own steps in order.
-    for group in 0..4 {
-        for task in 0..2 {
-            let steps: Vec<_> = first
-                .iter()
-                .filter(|e| e.0 == group && e.1 == task)
-                .map(|e| e.2)
-                .collect();
-            assert_eq!(steps, [0, 1, 2]);
+        let (exe, log) = lifo_executor();
+        let order = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let mut handles = Vec::new();
+        for i in 0..3u64 {
+            let order = order.clone();
+            handles.push(exe.with_group(TaskGroup(i + 1), || {
+                exe.spawn(async move {
+                    order.borrow_mut().push((i, 0));
+                    yield_now().await;
+                    order.borrow_mut().push((i, 1));
+                })
+            }));
+        }
+
+        // LIFO: the last spawned task runs first, and a task that wakes itself
+        // runs again before the others.
+        while exe.tick() {}
+        assert_eq!(
+            *order.borrow(),
+            [(2, 0), (2, 1), (1, 0), (1, 1), (0, 0), (0, 1)]
+        );
+        assert!(handles.iter().all(|h| h.is_finished()));
+        assert_eq!(exe.num_alive_tasks(), 0);
+
+        // Every runnable task was handed to the scheduler, and every task was
+        // removed once finished.
+        let log = log.lock().unwrap();
+        let scheduled = log.iter().filter(|e| e.0 == "schedule").count();
+        let removed = log.iter().filter(|e| e.0 == "remove").count();
+        assert_eq!(scheduled, 6);
+        assert_eq!(removed, 3);
+    }
+
+    #[test]
+    fn test_scheduler_skips_tasks_that_left() {
+        setup_log();
+
+        let (exe, _log) = lifo_executor();
+        let ran = std::rc::Rc::new(Cell::new(0));
+
+        let first = {
+            let ran = ran.clone();
+            exe.spawn(async move { ran.set(ran.get() + 1) })
+        };
+        // Queued but killed and cancelled before it ever runs.
+        let killed = exe.with_group(TaskGroup(1), || {
+            let ran = ran.clone();
+            exe.spawn(async move { ran.set(ran.get() + 10) })
+        });
+        let dropped = {
+            let ran = ran.clone();
+            exe.spawn(async move { ran.set(ran.get() + 100) })
+        };
+        drop(dropped);
+        exe.cancel_group(TaskGroup(1));
+        assert!(exe.has_task());
+
+        while exe.tick() {}
+        assert_eq!(ran.get(), 1);
+        assert!(first.is_finished() && killed.is_finished());
+        assert_eq!(exe.num_alive_tasks(), 0);
+        assert!(!exe.has_task());
+    }
+
+    #[test]
+    fn test_scheduler_with_cross_thread_wake() {
+        setup_log();
+
+        let (exe, log) = lifo_executor();
+        let (tx, rx) = std::sync::mpsc::channel::<Waker>();
+        let mut sent = false;
+        let task = exe.spawn(std::future::poll_fn(move |cx| {
+            if sent {
+                Poll::Ready(())
+            } else {
+                sent = true;
+                tx.send(cx.waker().clone()).unwrap();
+                Poll::Pending
+            }
+        }));
+        exe.tick();
+        std::thread::spawn(move || rx.recv().unwrap().wake())
+            .join()
+            .unwrap();
+        // The remote wake is drained into the scheduler on the next tick.
+        exe.tick();
+        assert!(task.is_finished());
+        let scheduled = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.0 == "schedule")
+            .count();
+        assert_eq!(scheduled, 2);
+    }
+
+    /// Polls a random runnable task, chosen by a small seeded PRNG
+    /// (xorshift64*).
+    ///
+    /// This is the kind of scheduler a deterministic simulation installs: the
+    /// order looks random, but the same seed always gives the same order.
+    struct Seeded {
+        state: u64,
+        runnable: Vec<TaskKey>,
+    }
+
+    impl Seeded {
+        fn new(seed: u64) -> Self {
+            Self {
+                // xorshift must not start from zero.
+                state: seed | 1,
+                runnable: Vec::new(),
+            }
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.state ^= self.state >> 12;
+            self.state ^= self.state << 25;
+            self.state ^= self.state >> 27;
+            self.state.wrapping_mul(0x2545_F491_4F6C_DD1D)
         }
     }
-}
 
-#[test]
-fn test_cancel_group_leaves_other_groups_running() {
-    setup_log();
+    impl Scheduler for Seeded {
+        fn schedule(&mut self, key: TaskKey) {
+            self.runnable.push(key);
+        }
 
-    // Four groups, each with two tasks that never finish on their
-    // own, run under the seeded scheduler.
-    let exe = seeded_executor(42);
-    let dropped: Vec<_> = (0..4)
-        .map(|_| std::rc::Rc::new(Cell::new(0usize)))
-        .collect();
-    let mut handles = Vec::new();
-    for (group, dropped) in dropped.iter().enumerate() {
-        exe.with_group(TaskGroup(group as u64 + 1), || {
-            for _ in 0..2 {
-                let guard = DropCount(dropped.clone());
-                handles.push(exe.spawn(async move {
-                    let _guard = guard;
-                    loop {
-                        yield_now().await;
-                    }
-                }));
+        fn next(&mut self) -> Option<TaskKey> {
+            if self.runnable.is_empty() {
+                return None;
             }
-        });
+            let i = (self.next_u64() % self.runnable.len() as u64) as usize;
+            Some(self.runnable.swap_remove(i))
+        }
+
+        fn remove(&mut self, key: TaskKey) {
+            self.runnable.retain(|k| *k != key);
+        }
     }
-    for _ in 0..5 {
+
+    fn seeded_executor(seed: u64) -> Executor {
+        Executor::with_config(ExecutorConfig {
+            scheduler: Some(SchedulerFactory::new(move || Box::new(Seeded::new(seed)))),
+            ..Default::default()
+        })
+    }
+
+    /// Runs four groups, each with two tasks that yield a few times,
+    /// and returns the order in which the steps ran.
+    fn seeded_run(seed: u64) -> Vec<(u64, u64, u64)> {
+        let exe = seeded_executor(seed);
+        let order = std::rc::Rc::new(RefCell::new(Vec::new()));
+        for group in 0..4u64 {
+            exe.with_group(TaskGroup(group + 1), || {
+                for task in 0..2u64 {
+                    let order = order.clone();
+                    exe.spawn(async move {
+                        for step in 0..3u64 {
+                            order.borrow_mut().push((group, task, step));
+                            yield_now().await;
+                        }
+                    })
+                    .detach();
+                }
+            });
+        }
+        while exe.tick() {}
+        assert_eq!(exe.num_alive_tasks(), 0);
+        order.take()
+    }
+
+    #[test]
+    fn test_seeded_scheduler_is_reproducible() {
+        setup_log();
+
+        let first = seeded_run(42);
+        assert_eq!(first.len(), 4 * 2 * 3);
+        // The same seed gives the same interleaving, run after run.
+        assert_eq!(first, seeded_run(42));
+        // Another seed gives another interleaving, which is what lets a
+        // simulation explore orders.
+        assert_ne!(first, seeded_run(7));
+        // Each task still runs its own steps in order.
+        for group in 0..4 {
+            for task in 0..2 {
+                let steps: Vec<_> = first
+                    .iter()
+                    .filter(|e| e.0 == group && e.1 == task)
+                    .map(|e| e.2)
+                    .collect();
+                assert_eq!(steps, [0, 1, 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_cancel_group_leaves_other_groups_running() {
+        setup_log();
+
+        // Four groups, each with two tasks that never finish on their
+        // own, run under the seeded scheduler.
+        let exe = seeded_executor(42);
+        let dropped: Vec<_> = (0..4)
+            .map(|_| std::rc::Rc::new(Cell::new(0usize)))
+            .collect();
+        let mut handles = Vec::new();
+        for (group, dropped) in dropped.iter().enumerate() {
+            exe.with_group(TaskGroup(group as u64 + 1), || {
+                for _ in 0..2 {
+                    let guard = DropCount(dropped.clone());
+                    handles.push(exe.spawn(async move {
+                        let _guard = guard;
+                        loop {
+                            yield_now().await;
+                        }
+                    }));
+                }
+            });
+        }
+        for _ in 0..5 {
+            exe.tick();
+        }
+
+        // Cancel group 3: both of its tasks are dropped at once, the others
+        // keep running.
+        assert_eq!(exe.cancel_group(TaskGroup(3)), 2);
         exe.tick();
+        let counts: Vec<_> = dropped.iter().map(|d| d.get()).collect();
+        assert_eq!(counts, [0, 0, 2, 0]);
+        assert_eq!(exe.num_alive_tasks(), 6);
+        for (i, handle) in handles.iter().enumerate() {
+            assert_eq!(handle.is_finished(), i / 2 == 2);
+        }
+
+        drop(handles);
+        exe.tick();
+        assert_eq!(exe.num_alive_tasks(), 0);
     }
 
-    // Cancel group 3: both of its tasks are dropped at once, the others
-    // keep running.
-    assert_eq!(exe.cancel_group(TaskGroup(3)), 2);
-    exe.tick();
-    let counts: Vec<_> = dropped.iter().map(|d| d.get()).collect();
-    assert_eq!(counts, [0, 0, 2, 0]);
-    assert_eq!(exe.num_alive_tasks(), 6);
-    for (i, handle) in handles.iter().enumerate() {
-        assert_eq!(handle.is_finished(), i / 2 == 2);
-    }
+    /// Counts how many guards were dropped.
+    struct DropCount(std::rc::Rc<Cell<usize>>);
 
-    drop(handles);
-    exe.tick();
-    assert_eq!(exe.num_alive_tasks(), 0);
-}
-
-/// Counts how many guards were dropped.
-struct DropCount(std::rc::Rc<Cell<usize>>);
-
-impl Drop for DropCount {
-    fn drop(&mut self) {
-        self.0.set(self.0.get() + 1);
+    impl Drop for DropCount {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
     }
 }
