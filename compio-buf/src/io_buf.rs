@@ -510,8 +510,7 @@ pub trait IoBufMutExt: IoBufMut {
         unsafe { self.as_uninit() }.copy_within(src, dest);
     }
 
-    /// Returns an [`Uninit`], which is a [`Slice`] that only exposes
-    /// uninitialized bytes.
+    /// Returns an [`Uninit`] view of the buffer's spare capacity.
     ///
     /// It will always point to the uninitialized area of a [`IoBufMut`] even
     /// after reading in some bytes, which is done by [`SetLen`]. This
