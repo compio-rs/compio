@@ -7,20 +7,18 @@ use std::{
     time::Duration,
 };
 
-use compio_runtime::{
-    JoinError, Runnable, Runtime, Scheduler, SchedulerFactory, TaskGroup, TaskKey,
-};
+use compio_runtime::{JoinError, Runtime, Scheduler, SchedulerFactory, TaskGroup, TaskKey};
 
 /// Polls the most recently scheduled task first.
 struct Lifo {
     stack: Vec<TaskKey>,
-    groups: Arc<Mutex<Vec<TaskGroup>>>,
+    scheduled: Arc<Mutex<Vec<TaskKey>>>,
 }
 
 impl Scheduler for Lifo {
-    fn schedule(&mut self, task: Runnable) {
-        self.groups.lock().unwrap().push(task.group);
-        self.stack.push(task.key);
+    fn schedule(&mut self, key: TaskKey) {
+        self.scheduled.lock().unwrap().push(key);
+        self.stack.push(key);
     }
 
     fn next(&mut self) -> Option<TaskKey> {
@@ -30,13 +28,13 @@ impl Scheduler for Lifo {
 
 #[test]
 fn builder_installs_scheduler() {
-    let groups = Arc::new(Mutex::new(Vec::new()));
-    let factory_groups = groups.clone();
+    let scheduled = Arc::new(Mutex::new(Vec::new()));
+    let factory_scheduled = scheduled.clone();
     let rt = Runtime::builder()
         .scheduler(SchedulerFactory::new(move || {
             Box::new(Lifo {
                 stack: Vec::new(),
-                groups: factory_groups.clone(),
+                scheduled: factory_scheduled.clone(),
             })
         }))
         .build()
@@ -60,10 +58,8 @@ fn builder_installs_scheduler() {
     });
 
     assert_eq!(order, [3, 2, 1]);
-    assert_eq!(
-        &groups.lock().unwrap()[..3],
-        [TaskGroup(1), TaskGroup(2), TaskGroup(3)]
-    );
+    // The three spawned tasks went through it.
+    assert!(scheduled.lock().unwrap().len() >= 3);
 }
 
 #[test]

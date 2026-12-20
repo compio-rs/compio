@@ -42,7 +42,7 @@ pub use console::SpawnMeta;
 use crossbeam_queue::SegQueue;
 pub use group::TaskGroup;
 pub use join_handle::JoinHandle;
-pub use scheduler::{Runnable, Scheduler, SchedulerFactory, TaskKey};
+pub use scheduler::{Scheduler, SchedulerFactory, TaskKey};
 use util::panic_guard;
 
 cfg_select! {

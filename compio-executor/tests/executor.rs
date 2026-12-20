@@ -6,8 +6,8 @@ use std::{
 };
 
 use compio_executor::{
-    Executor, ExecutorConfig, JoinError, JoinHandle, Runnable, Scheduler, SchedulerFactory,
-    TaskGroup, TaskKey, Timer,
+    Executor, ExecutorConfig, JoinError, JoinHandle, Scheduler, SchedulerFactory, TaskGroup,
+    TaskKey, Timer,
 };
 
 std::thread_local! {
@@ -736,7 +736,7 @@ fn test_cancel_group_with_waker_on_another_thread() {
     assert!(!exe.tick());
 }
 
-type SchedLog = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, TaskKey, TaskGroup)>>>;
+type SchedLog = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, TaskKey)>>>;
 
 /// Polls the most recently scheduled task first, and records what it sees.
 #[derive(Default)]
@@ -746,12 +746,9 @@ struct Lifo {
 }
 
 impl Scheduler for Lifo {
-    fn schedule(&mut self, task: Runnable) {
-        self.log
-            .lock()
-            .unwrap()
-            .push(("schedule", task.key, task.group));
-        self.stack.push(task.key);
+    fn schedule(&mut self, key: TaskKey) {
+        self.log.lock().unwrap().push(("schedule", key));
+        self.stack.push(key);
     }
 
     fn next(&mut self) -> Option<TaskKey> {
@@ -759,10 +756,7 @@ impl Scheduler for Lifo {
     }
 
     fn remove(&mut self, key: TaskKey) {
-        self.log
-            .lock()
-            .unwrap()
-            .push(("remove", key, TaskGroup::NONE));
+        self.log.lock().unwrap().push(("remove", key));
     }
 }
 
@@ -809,20 +803,13 @@ fn test_scheduler_order_is_honoured() {
     assert!(handles.iter().all(|h| h.is_finished()));
     assert_eq!(exe.num_alive_tasks(), 0);
 
-    // Every runnable task and its group was handed to the scheduler, and every
-    // task was removed once finished.
+    // Every runnable task was handed to the scheduler, and every task was
+    // removed once finished.
     let log = log.lock().unwrap();
     let scheduled = log.iter().filter(|e| e.0 == "schedule").count();
     let removed = log.iter().filter(|e| e.0 == "remove").count();
     assert_eq!(scheduled, 6);
     assert_eq!(removed, 3);
-    let groups: Vec<_> = log
-        .iter()
-        .filter(|e| e.0 == "schedule")
-        .map(|e| e.2)
-        .take(3)
-        .collect();
-    assert_eq!(groups, [TaskGroup(1), TaskGroup(2), TaskGroup(3)]);
 }
 
 #[test]
@@ -915,8 +902,8 @@ impl Seeded {
 }
 
 impl Scheduler for Seeded {
-    fn schedule(&mut self, task: Runnable) {
-        self.runnable.push(task.key);
+    fn schedule(&mut self, key: TaskKey) {
+        self.runnable.push(key);
     }
 
     fn next(&mut self) -> Option<TaskKey> {

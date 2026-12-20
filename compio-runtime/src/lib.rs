@@ -48,8 +48,8 @@ use std::{
 use compio_driver::{AsRawFd, DriverType, OpCode, Proactor, ProactorBuilder, RawFd};
 pub use compio_driver::{BufferPool, ErrorExt};
 pub use compio_executor::{
-    Clock, JoinError, JoinHandle, ResumeUnwind, Runnable, Scheduler, SchedulerFactory, SpawnMeta,
-    TaskGroup, TaskKey, Timer, console,
+    Clock, JoinError, JoinHandle, ResumeUnwind, Scheduler, SchedulerFactory, SpawnMeta, TaskGroup,
+    TaskKey, Timer, console,
 };
 use compio_executor::{Executor, ExecutorConfig};
 use compio_log::{debug, instrument};

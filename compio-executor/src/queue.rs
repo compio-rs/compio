@@ -3,9 +3,7 @@ use std::{fmt::Debug, ptr::NonNull};
 use compio_send_wrapper::SendWrapper;
 use slotmap::new_key_type;
 
-use crate::{
-    Runnable, Scheduler, Shared, TaskGroup, console::SpawnMeta, task::Task, util::assert_not_impl,
-};
+use crate::{Scheduler, Shared, TaskGroup, console::SpawnMeta, task::Task, util::assert_not_impl};
 
 new_key_type! { pub struct TaskId; }
 
@@ -304,8 +302,7 @@ impl Inner {
 
         item.is_hot = true;
         if self.scheduler.is_some() {
-            let group = item.group;
-            self.schedule(key, group);
+            self.schedule(key);
             return;
         }
 
@@ -319,13 +316,10 @@ impl Inner {
     }
 
     #[cold]
-    fn schedule(&mut self, key: TaskId, group: TaskGroup) {
+    fn schedule(&mut self, key: TaskId) {
         if let Some(scheduler) = &mut self.scheduler {
             self.queued += 1;
-            scheduler.schedule(Runnable {
-                key: key.into(),
-                group,
-            });
+            scheduler.schedule(key.into());
         }
     }
 

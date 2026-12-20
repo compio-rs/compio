@@ -5,7 +5,7 @@ use std::{
 
 use slotmap::{Key, KeyData};
 
-use crate::{TaskGroup, queue::TaskId};
+use crate::queue::TaskId;
 
 /// The identity of a live task within one executor.
 ///
@@ -36,15 +36,6 @@ impl From<TaskKey> for TaskId {
     }
 }
 
-/// A task that became runnable, as handed to [`Scheduler::schedule`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Runnable {
-    /// The task.
-    pub key: TaskKey,
-    /// The group of the task.
-    pub group: TaskGroup,
-}
-
 /// Decides the order in which runnable tasks are polled.
 ///
 /// The executor still tracks which tasks are runnable, so a task is never
@@ -55,8 +46,9 @@ pub struct Runnable {
 /// must not spawn, wake or cancel tasks, or otherwise call back into the
 /// executor.
 pub trait Scheduler: 'static {
-    /// `task` became runnable: it was spawned, or woken while not queued.
-    fn schedule(&mut self, task: Runnable);
+    /// The task `key` became runnable: it was spawned, or woken while not
+    /// queued.
+    fn schedule(&mut self, key: TaskKey);
 
     /// Returns the task to poll next.
     ///
