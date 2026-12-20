@@ -28,6 +28,7 @@ use thiserror::Error;
 use crate::{
     RecvStream, SendStream, Socket,
     sync::{
+        event::Event,
         mutex_blocking::{Mutex, MutexGuard},
         shared::Shared,
     },
@@ -45,6 +46,11 @@ pub(crate) struct ConnectionState {
     pub(crate) error: Option<ConnectionError>,
     connected: bool,
     worker: Option<JoinHandle<()>>,
+    /// The worker has finished: the connection is drained.
+    drained: bool,
+    /// Wakes the `closed()` calls waiting for the connection to drain. A
+    /// dropped `closed()` drops its listener, so it leaves nothing behind.
+    on_drained: Event,
     poller: Option<Waker>,
     on_connected: Option<Waker>,
     on_handshake_data: Option<Waker>,
@@ -145,6 +151,8 @@ impl ConnectionInner {
                 connected: false,
                 error: None,
                 worker: None,
+                drained: false,
+                on_drained: Event::new(),
                 poller: None,
                 on_connected: None,
                 on_handshake_data: None,
@@ -294,8 +302,11 @@ impl ConnectionInner {
             }
         }
 
+        let mut state = self.state();
+        state.drained = true;
+        state.on_drained.notify(usize::MAX);
         // Break the reference cycle.
-        if let Some(worker) = self.state().worker.take() {
+        if let Some(worker) = state.worker.take() {
             worker.detach();
         }
     }
@@ -663,9 +674,17 @@ impl Connection {
 
     /// Wait for the connection to be closed for any reason.
     pub async fn closed(&self) -> ConnectionError {
-        let worker = self.0.state().worker.take();
-        if let Some(worker) = worker {
-            let _ = worker.await;
+        // Wait for the worker to finish without owning its handle: dropping
+        // this future must not cancel the task that drives the connection.
+        loop {
+            let listener = {
+                let state = self.0.state();
+                if state.drained {
+                    break;
+                }
+                state.on_drained.listen()
+            };
+            listener.await;
         }
 
         self.0.try_state().unwrap_err()
