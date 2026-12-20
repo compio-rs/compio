@@ -23,6 +23,8 @@ struct SyncReadBuf {
 
 impl SyncReadBuf {
     pub fn new(start_capacity: usize, base_capacity: usize, max_buffer_size: usize) -> Self {
+        let base_capacity = base_capacity.min(max_buffer_size);
+        let start_capacity = start_capacity.min(max_buffer_size);
         Self {
             buf: Buffer::with_capacity(start_capacity),
             eof: false,
@@ -140,14 +142,17 @@ impl SyncReadBuf {
                 let available_space = capacity - current_len;
 
                 // If target space is less than base capacity, grow the buffer.
-                let target_space = self.base_capacity;
+                let target_space = self
+                    .base_capacity
+                    .max(1)
+                    .min(self.max_buffer_size - current_len);
                 if available_space < target_space {
-                    let new_capacity = current_len + target_space;
-                    let _ = inner.reserve_exact(new_capacity - capacity);
+                    let _ = inner.reserve_exact(target_space);
                 }
 
                 let len = inner.buf_len();
-                let read_slice = inner.slice(len..);
+                let max_read = inner.buf_capacity().min(self.max_buffer_size);
+                let read_slice = inner.slice(len..max_read);
                 stream.read(read_slice).await.into_inner()
             })
             .await?;
@@ -167,6 +172,8 @@ struct SyncWriteBuf {
 
 impl SyncWriteBuf {
     pub fn new(start_capacity: usize, base_capacity: usize, max_buffer_size: usize) -> Self {
+        let base_capacity = base_capacity.min(max_buffer_size);
+        let start_capacity = start_capacity.min(max_buffer_size);
         Self {
             buf: Buffer::with_capacity(start_capacity),
             base_capacity,
@@ -192,7 +199,14 @@ impl SyncWriteBuf {
                 if inner.buf_len() + buf.len() > self.max_buffer_size {
                     let space = self.max_buffer_size - inner.buf_len();
                     if space == 0 {
-                        Err(would_block("write buffer full, need to flush"))
+                        if inner.buf_len() == 0 {
+                            Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "write buffer size limit (0) exceeded",
+                            ))
+                        } else {
+                            Err(would_block("write buffer full, need to flush"))
+                        }
                     } else {
                         inner.extend_from_slice(&buf[..space])?;
                         Ok(space)
@@ -501,7 +515,8 @@ impl<S: crate::AsyncRead> SyncStream<S> {
     ///
     /// This method:
     /// 1. Compacts the buffer if there's unconsumed data
-    /// 2. Ensures there's space for at least `base_capacity` more bytes
+    /// 2. Ensures spare capacity up to `base_capacity` (at least 1 byte, capped
+    ///    by `max_buffer_size`)
     /// 3. Reads data from the underlying stream
     /// 4. Returns the number of bytes read (0 indicates EOF)
     ///
