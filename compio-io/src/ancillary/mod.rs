@@ -83,19 +83,26 @@ pub struct AncillaryIter<'a> {
 impl<'a> AncillaryIter<'a> {
     /// Create [`AncillaryIter`] with the given buffer.
     ///
+    /// A buffer too short to hold a control message header yields nothing:
+    /// `recvmsg` returns an empty control buffer when no control message was
+    /// delivered.
+    ///
     /// # Panics
     ///
-    /// This function will panic if the buffer is too short or not properly
-    /// aligned.
+    /// This function will panic if the buffer is not properly aligned.
     ///
     /// # Safety
     ///
     /// The buffer should contain valid control messages.
     pub unsafe fn new(buffer: &'a [u8]) -> Self {
-        Self {
-            inner: sys::CMsgIter::new(buffer.as_ptr(), buffer.len()),
-            buffer,
-        }
+        #[allow(clippy::unnecessary_cast)]
+        let header_space = unsafe { sys::CMSG_SPACE(0) } as usize;
+        let inner = if buffer.len() < header_space {
+            sys::CMsgIter::empty()
+        } else {
+            sys::CMsgIter::new(buffer.as_ptr(), buffer.len())
+        };
+        Self { inner, buffer }
     }
 }
 
