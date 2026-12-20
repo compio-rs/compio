@@ -360,13 +360,22 @@ impl Inner {
         None
     }
 
-    /// Take an item that has been removed from the map off the ready list.
-    fn detach(&mut self, key: TaskId, item: &Item) {
+    /// Tell the scheduler that a task left.
+    #[cold]
+    fn detach_scheduled(&mut self, key: TaskId, is_hot: bool) {
         if let Some(scheduler) = &mut self.scheduler {
-            if item.is_hot {
+            if is_hot {
                 self.queued -= 1;
             }
             scheduler.remove(key.into());
+        }
+    }
+
+    /// Take an item that has been removed from the map off the ready list.
+    #[inline]
+    fn detach(&mut self, key: TaskId, item: &Item) {
+        if self.scheduler.is_some() {
+            self.detach_scheduled(key, item.is_hot);
             return;
         }
 
