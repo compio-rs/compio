@@ -52,6 +52,16 @@ pub(crate) use crate::{
     socket::*,
 };
 
+/// Returns the current time on the runtime's clock.
+///
+/// Every `now` handed to [`quinn_proto`] must come from here, so that it reads
+/// the same clock as the timers that drive the connections; see
+/// `compio_runtime::RuntimeBuilder::clock`.
+#[inline]
+pub(crate) fn now() -> std::time::Instant {
+    compio_runtime::time::Instant::now().into_std()
+}
+
 /// HTTP/3 support via [`h3`].
 #[cfg(feature = "h3")]
 pub mod h3 {

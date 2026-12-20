@@ -10,7 +10,6 @@ use std::{
     ptr,
     sync::Arc,
     task::{Context, Poll, Waker},
-    time::Instant,
 };
 
 use compio_buf::{BufResult, bytes::Bytes};
@@ -65,7 +64,7 @@ impl EndpointState {
         if meta.len == 0 {
             return;
         }
-        let now = Instant::now();
+        let now = crate::now();
         for data in buf[..meta.len]
             .chunks(meta.stride.min(meta.len))
             .map(Into::into)
@@ -228,7 +227,7 @@ impl EndpointInner {
 
         let (handle, conn) = state
             .endpoint
-            .connect(Instant::now(), config, remote, server_name)?;
+            .connect(crate::now(), config, remote, server_name)?;
         state.stats.outgoing_handshakes += 1;
 
         Ok(state.new_connection(handle, conn, self.socket.clone(), self.events.0.clone()))
@@ -256,7 +255,7 @@ impl EndpointInner {
     ) -> Result<Connecting, ConnectionError> {
         let mut state = self.state.lock();
         let mut resp_buf = Vec::new();
-        let now = Instant::now();
+        let now = crate::now();
         match state
             .endpoint
             .accept(incoming, now, &mut resp_buf, server_config.map(Arc::new))
