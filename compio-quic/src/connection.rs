@@ -14,7 +14,7 @@ use flume::{Receiver, Sender};
 use futures_util::{
     FutureExt, StreamExt,
     future::{self, Fuse, FusedFuture, LocalBoxFuture},
-    select, stream,
+    select_biased, stream,
 };
 #[cfg(rustls)]
 use quinn_proto::crypto::rustls::HandshakeData;
@@ -208,14 +208,19 @@ impl ConnectionInner {
         let mut transmit_fut = pin!(Fuse::terminated());
 
         loop {
-            let mut state = select! {
-                _ = poller.select_next_some() => self.state(),
-                _ = timer => {
-                    timer.reset(None);
-                    let mut state = self.state();
-                    state.conn.handle_timeout(crate::now());
-                    state
-                }
+            // `select_biased!` polls the branches in this order, so the outcome
+            // depends only on which sources are ready, not on a random pick.
+            // Incoming events come before the timer, so a packet that arrived
+            // in time is not preceded by a spurious timeout. The poller only
+            // reruns the loop body, which every branch does, so it goes last.
+            let mut state = select_biased! {
+                buf = transmit_fut => {
+                    // The following line is required to avoid "type annotations needed" error
+                    let mut buf: Vec<_> = buf;
+                    buf.clear();
+                    send_buf = Some(buf);
+                    self.state()
+                },
                 events = event_stream.select_next_some() => {
                     let mut state = self.state();
                     for event in events {
@@ -226,13 +231,13 @@ impl ConnectionInner {
                     }
                     state
                 },
-                buf = transmit_fut => {
-                    // The following line is required to avoid "type annotations needed" error
-                    let mut buf: Vec<_> = buf;
-                    buf.clear();
-                    send_buf = Some(buf);
-                    self.state()
-                },
+                _ = timer => {
+                    timer.reset(None);
+                    let mut state = self.state();
+                    state.conn.handle_timeout(crate::now());
+                    state
+                }
+                _ = poller.select_next_some() => self.state(),
             };
 
             if let Some(mut buf) = send_buf.take() {

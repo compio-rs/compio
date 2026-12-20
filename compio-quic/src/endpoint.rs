@@ -19,7 +19,7 @@ use compio_net::ToSocketAddrsAsync;
 use compio_net::UdpSocket;
 use compio_runtime::{JoinHandle, SpawnMeta};
 use flume::{Receiver, Sender, unbounded};
-use futures_util::{FutureExt, StreamExt, future, select, task::AtomicWaker};
+use futures_util::{FutureExt, StreamExt, future, select_biased, task::AtomicWaker};
 use quinn_proto::{
     ClientConfig, ConnectError, ConnectionError, ConnectionHandle, DatagramEvent, EndpointConfig,
     EndpointEvent, ServerConfig, Transmit, VarInt,
@@ -319,7 +319,18 @@ impl EndpointInner {
         let mut event_stream = self.events.1.stream().ready_chunks(100);
 
         loop {
-            let mut state = select! {
+            // `select_biased!` polls the branches in this order, so the outcome
+            // depends only on which sources are ready. Connection events come
+            // first, so received datagrams see up-to-date connection state and
+            // a flood of datagrams cannot hold them back.
+            let mut state = select_biased! {
+                events = event_stream.select_next_some() => {
+                    let mut state = self.state.lock();
+                    for (ch, event) in events {
+                        state.handle_event(ch, event);
+                    }
+                    state
+                },
                 BufResult(res, recv_buf) = recv_fut => {
                     let mut state = self.state.lock();
                     match res {
@@ -328,13 +339,6 @@ impl EndpointInner {
                         Err(e) => break Err(e),
                     }
                     recv_fut.set(self.socket.recv(recv_buf).fuse());
-                    state
-                },
-                events = event_stream.select_next_some() => {
-                    let mut state = self.state.lock();
-                    for (ch, event) in events {
-                        state.handle_event(ch, event);
-                    }
                     state
                 },
             };
