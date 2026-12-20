@@ -140,7 +140,8 @@ impl<'a, B: IoBufMut + ?Sized> AncillaryBuilder<'a, B> {
         ty: i32,
         value: &T,
     ) -> Result<(), CodecError> {
-        if !self.inner.is_space_enough(T::SIZE) {
+        let space = sys::space(T::SIZE).ok_or(CodecError::BufferTooSmall)?;
+        if !self.inner.is_space_enough(space) {
             return Err(CodecError::BufferTooSmall);
         }
 
@@ -153,9 +154,10 @@ impl<'a, B: IoBufMut + ?Sized> AncillaryBuilder<'a, B> {
         .expect("sufficient space");
         cmsg.set_level(level);
         cmsg.set_ty(ty);
-        unsafe {
-            self.buffer.advance(cmsg.encode_data(value)?);
-        }
+        cmsg.encode_data(value)?;
+        // SAFETY: The entire message, including padding, fits and is
+        // initialized.
+        unsafe { self.buffer.advance(space) };
 
         unsafe { self.inner.next(self.buffer.buf_mut_ptr().cast()) };
 
@@ -240,12 +242,13 @@ impl<const N: usize> DerefMut for AncillaryBuf<N> {
 /// This is the platform-appropriate equivalent of `CMSG_SPACE(T::SIZE)` on
 /// Unix or `WSA_CMSG_SPACE(T::SIZE)` on Windows, and can be used as a const
 /// generic argument for [`AncillaryBuf`].
+///
+/// # Panics
+///
+/// Panics if the padded message exceeds the platform's control message size
+/// limit.
 pub const fn ancillary_space<T: AncillaryData>() -> usize {
-    // SAFETY: CMSG_SPACE is always safe
-    #[allow(clippy::unnecessary_cast)]
-    unsafe {
-        sys::CMSG_SPACE(T::SIZE as _) as usize
-    }
+    sys::space(T::SIZE).expect("ancillary message too large")
 }
 
 /// Error that can occur when encoding or decoding ancillary data.
