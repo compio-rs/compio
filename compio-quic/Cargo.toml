@@ -39,7 +39,7 @@ flume = { workspace = true, default-features = false, features = ["async"] }
 futures-util = { workspace = true }
 thiserror = { workspace = true }
 rustc-hash = "2.0.0"
-synchrony = { workspace = true }
+synchrony = { workspace = true, features = ["event"] }
 
 # Windows specific dependencies
 [target.'cfg(windows)'.dependencies]
