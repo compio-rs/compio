@@ -385,22 +385,31 @@ where
 }
 
 impl<S: AsyncWrite + Unpin + 'static> AsyncWriteStream<S> {
-    fn poll_flush_impl(self: Pin<&mut Self>) -> Poll<io::Result<usize>> {
-        let this = self.project();
-        // SAFETY:
-        // - The future won't live longer than the stream.
-        // - The stream is `Unpin`.
-        let inner = unsafe { extend_lifetime_mut(this.inner.get_mut()) };
-        let arr = WakerArrayRef::new([
-            this.write_waker.as_ref(),
-            this.flush_waker.as_ref(),
-            this.close_waker.as_ref(),
-        ]);
-        arr.with(|waker| {
-            let cx = &mut Context::from_waker(waker);
-            let res = poll_future!(this.write_future, cx, inner.flush_write_buf());
-            Poll::Ready(res)
-        })
+    fn poll_flush_impl(mut self: Pin<&mut Self>) -> Poll<io::Result<()>> {
+        loop {
+            let this = self.as_mut().project();
+            let mut inner = this.inner;
+            let arr = WakerArrayRef::new([
+                this.write_waker.as_ref(),
+                this.flush_waker.as_ref(),
+                this.close_waker.as_ref(),
+            ]);
+            ready!(arr.with(|waker| {
+                let cx = &mut Context::from_waker(waker);
+                // SAFETY:
+                // - The future won't live longer than the stream.
+                // - The stream is `Unpin`.
+                let res = poll_future!(
+                    this.write_future,
+                    cx,
+                    unsafe { extend_lifetime_mut(inner.as_mut().get_mut()) }.flush_write_buf()
+                );
+                Poll::Ready(res)
+            }))?;
+            if !self.inner.has_pending_write() {
+                return Poll::Ready(Ok(()));
+            }
+        }
     }
 
     fn poll_close_impl(self: Pin<&mut Self>) -> Poll<io::Result<()>> {
@@ -455,7 +464,7 @@ impl<S: AsyncWrite + Unpin + 'static> futures_util::AsyncWrite for AsyncWriteStr
         }
         let res = ready!(self.as_mut().poll_flush_impl());
         self.project().flush_waker.take();
-        Poll::Ready(res.map(|_| ()))
+        Poll::Ready(res)
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
