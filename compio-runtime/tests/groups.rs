@@ -7,17 +7,19 @@ use std::{
     time::Duration,
 };
 
-use compio_runtime::{JoinError, Runnable, Runtime, Scheduler, SchedulerFactory, TaskKey, TaskTag};
+use compio_runtime::{
+    JoinError, Runnable, Runtime, Scheduler, SchedulerFactory, TaskGroup, TaskKey,
+};
 
 /// Polls the most recently scheduled task first.
 struct Lifo {
     stack: Vec<TaskKey>,
-    tags: Arc<Mutex<Vec<TaskTag>>>,
+    groups: Arc<Mutex<Vec<TaskGroup>>>,
 }
 
 impl Scheduler for Lifo {
     fn schedule(&mut self, task: Runnable) {
-        self.tags.lock().unwrap().push(task.tag);
+        self.groups.lock().unwrap().push(task.group);
         self.stack.push(task.key);
     }
 
@@ -28,13 +30,13 @@ impl Scheduler for Lifo {
 
 #[test]
 fn builder_installs_scheduler() {
-    let tags = Arc::new(Mutex::new(Vec::new()));
-    let factory_tags = tags.clone();
+    let groups = Arc::new(Mutex::new(Vec::new()));
+    let factory_groups = groups.clone();
     let rt = Runtime::builder()
         .scheduler(SchedulerFactory::new(move || {
             Box::new(Lifo {
                 stack: Vec::new(),
-                tags: factory_tags.clone(),
+                groups: factory_groups.clone(),
             })
         }))
         .build()
@@ -46,7 +48,7 @@ fn builder_installs_scheduler() {
         let handles: Vec<_> = (1..=3)
             .map(|i| {
                 let order = order.clone();
-                rt.with_tag(TaskTag(i), || {
+                rt.with_group(TaskGroup(i), || {
                     compio_runtime::spawn(async move { order.borrow_mut().push(i) })
                 })
             })
@@ -59,23 +61,23 @@ fn builder_installs_scheduler() {
 
     assert_eq!(order, [3, 2, 1]);
     assert_eq!(
-        &tags.lock().unwrap()[..3],
-        [TaskTag(1), TaskTag(2), TaskTag(3)]
+        &groups.lock().unwrap()[..3],
+        [TaskGroup(1), TaskGroup(2), TaskGroup(3)]
     );
 }
 
 #[test]
 #[cfg(feature = "time")]
-fn cancel_tagged_kills_parked_tasks() {
+fn cancel_group_kills_parked_tasks() {
     let rt = Runtime::new().unwrap();
     rt.block_on(async {
         let rt = Runtime::current();
         let reached = Rc::new(Cell::new(false));
 
-        // A "process": a main task that spawns a worker, both parked on timers.
+        // A group: a main task that spawns a worker, both parked on timers.
         let main = {
             let reached = reached.clone();
-            rt.with_tag(TaskTag(1), || {
+            rt.with_group(TaskGroup(1), || {
                 compio_runtime::spawn(async move {
                     let worker = compio_runtime::spawn(async move {
                         compio_runtime::time::sleep(Duration::from_secs(3600)).await;
@@ -86,7 +88,7 @@ fn cancel_tagged_kills_parked_tasks() {
                 })
             })
         };
-        let survivor = rt.with_tag(TaskTag(2), || {
+        let survivor = rt.with_group(TaskGroup(2), || {
             compio_runtime::spawn(async {
                 compio_runtime::time::sleep(Duration::from_millis(1)).await;
                 7
@@ -95,7 +97,7 @@ fn cancel_tagged_kills_parked_tasks() {
         compio_runtime::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(rt.num_alive_tasks(), 2);
 
-        assert_eq!(rt.cancel_tagged(TaskTag(1)), 2);
+        assert_eq!(rt.cancel_group(TaskGroup(1)), 2);
         // The block_on future waits for the killed task; the runtime must not
         // sleep on the hour-long timers to get there.
         assert!(matches!(main.await, Err(JoinError::Cancelled)));
@@ -106,15 +108,15 @@ fn cancel_tagged_kills_parked_tasks() {
 }
 
 #[test]
-fn cancel_tagged_from_the_tagged_task() {
+fn cancel_group_from_a_task_in_the_group() {
     let rt = Runtime::new().unwrap();
     let res = rt.block_on(async {
         let rt = Runtime::current();
-        rt.with_tag(TaskTag(5), || {
+        rt.with_group(TaskGroup(5), || {
             compio_runtime::spawn(async {
                 let rt = Runtime::current();
-                assert_eq!(rt.current_tag(), TaskTag(5));
-                rt.cancel_tagged(rt.current_tag());
+                assert_eq!(rt.current_group(), TaskGroup(5));
+                rt.cancel_group(rt.current_group());
                 std::future::pending::<()>().await
             })
         })

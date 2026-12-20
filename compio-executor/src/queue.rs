@@ -4,7 +4,7 @@ use compio_send_wrapper::SendWrapper;
 use slotmap::new_key_type;
 
 use crate::{
-    Runnable, Scheduler, Shared, TaskTag, console::SpawnMeta, task::Task, util::assert_not_impl,
+    Runnable, Scheduler, Shared, TaskGroup, console::SpawnMeta, task::Task, util::assert_not_impl,
 };
 
 new_key_type! { pub struct TaskId; }
@@ -48,7 +48,7 @@ struct Inner {
     scheduler: Option<Box<dyn Scheduler>>,
     /// Number of runnable tasks handed to the scheduler and not yet popped.
     queued: usize,
-    /// Tasks marked by [`TaskQueue::doom_tagged`] and not yet dropped.
+    /// Tasks marked by [`TaskQueue::doom_group`] and not yet dropped.
     doomed: Vec<TaskId>,
 }
 
@@ -57,7 +57,7 @@ struct Item {
     prev: Option<TaskId>,
     next: Option<TaskId>,
     task: Option<Task>,
-    tag: TaskTag,
+    group: TaskGroup,
     is_hot: bool,
     /// To be dropped instead of polled again.
     doomed: bool,
@@ -131,7 +131,7 @@ impl TaskQueue {
     }
 
     /// Unlink before polling so the task can immediately wake itself again.
-    pub fn pop_hot(&self) -> Option<(TaskId, Task, TaskTag)> {
+    pub fn pop_hot(&self) -> Option<(TaskId, Task, TaskGroup)> {
         unsafe {
             self.with_inner(|inner| {
                 if inner.scheduler.is_some() {
@@ -141,7 +141,7 @@ impl TaskQueue {
                 let item = &mut inner.map[key];
                 debug_assert!(item.is_hot && item.prev.is_none());
                 let task = item.task.take().expect("Task has already been taken");
-                let tag = item.tag;
+                let group = item.group;
                 item.is_hot = false;
                 inner.head = item.next.take();
                 if let Some(next) = inner.head {
@@ -149,7 +149,7 @@ impl TaskQueue {
                 } else {
                     inner.tail = None;
                 }
-                Some((key, task, tag))
+                Some((key, task, group))
             })
         }
     }
@@ -179,7 +179,7 @@ impl TaskQueue {
         tracker: SendWrapper<()>,
         future: F,
         meta: SpawnMeta,
-        tag: TaskTag,
+        group: TaskGroup,
         doomed: bool,
     ) -> Task {
         unsafe {
@@ -192,7 +192,7 @@ impl TaskQueue {
                         prev: None,
                         next: None,
                         task: Some(ptr),
-                        tag,
+                        group,
                         is_hot: false,
                         doomed,
                     }
@@ -225,16 +225,16 @@ impl TaskQueue {
         }
     }
 
-    /// Mark every task tagged `tag` to be dropped by [`take_doomed`], and
+    /// Mark every task in `group` to be dropped by [`take_doomed`], and
     /// return how many were newly marked.
     ///
     /// [`take_doomed`]: Self::take_doomed
-    pub fn doom_tagged(&self, tag: TaskTag) -> usize {
+    pub fn doom_group(&self, group: TaskGroup) -> usize {
         unsafe {
             self.with_inner(|inner| {
                 let mut count = 0;
                 for (key, item) in &mut inner.map {
-                    if item.tag == tag && !item.doomed {
+                    if item.group == group && !item.doomed {
                         item.doomed = true;
                         inner.doomed.push(key);
                         count += 1;
@@ -304,8 +304,8 @@ impl Inner {
 
         item.is_hot = true;
         if self.scheduler.is_some() {
-            let tag = item.tag;
-            self.schedule(key, tag);
+            let group = item.group;
+            self.schedule(key, group);
             return;
         }
 
@@ -319,12 +319,12 @@ impl Inner {
     }
 
     #[cold]
-    fn schedule(&mut self, key: TaskId, tag: TaskTag) {
+    fn schedule(&mut self, key: TaskId, group: TaskGroup) {
         if let Some(scheduler) = &mut self.scheduler {
             self.queued += 1;
             scheduler.schedule(Runnable {
                 key: key.into(),
-                tag,
+                group,
             });
         }
     }
@@ -338,7 +338,7 @@ impl Inner {
     /// Ask the scheduler for the next runnable task, skipping tasks that have
     /// left the queue since they were scheduled.
     #[cold]
-    fn pop_scheduled(&mut self) -> Option<(TaskId, Task, TaskTag)> {
+    fn pop_scheduled(&mut self) -> Option<(TaskId, Task, TaskGroup)> {
         let scheduler = self.scheduler.as_mut()?;
         while self.queued != 0 {
             let Some(key) = scheduler.next() else {
@@ -355,7 +355,7 @@ impl Inner {
             item.is_hot = false;
             self.queued -= 1;
             let task = item.task.take().expect("Task has already been taken");
-            return Some((key, task, item.tag));
+            return Some((key, task, item.group));
         }
         None
     }

@@ -27,10 +27,10 @@ use crate::{
 };
 
 pub mod console;
+mod group;
 mod join_handle;
 mod queue;
 mod scheduler;
-mod tag;
 mod task;
 mod util;
 mod waker;
@@ -40,9 +40,9 @@ use compio_send_wrapper::SendWrapper;
 pub use compio_task::{JoinError, ResumeUnwind};
 pub use console::SpawnMeta;
 use crossbeam_queue::SegQueue;
+pub use group::TaskGroup;
 pub use join_handle::JoinHandle;
 pub use scheduler::{Runnable, Scheduler, SchedulerFactory, TaskKey};
-pub use tag::TaskTag;
 use util::panic_guard;
 
 cfg_select! {
@@ -127,11 +127,11 @@ pub struct Executor {
     poll_limit: Cell<u32>,
     tick_interval: Option<Duration>,
     timer: Timer,
-    current_tag: Cell<TaskTag>,
+    current_group: Cell<TaskGroup>,
     /// Whether killed tasks are being dropped, so that tasks spawned by their
     /// destructors are killed as well.
     reaping: Cell<bool>,
-    /// Whether `cancel_tagged` marked tasks that have not been dropped yet.
+    /// Whether `cancel_group` marked tasks that have not been dropped yet.
     doomed: Cell<bool>,
 }
 
@@ -239,7 +239,7 @@ impl Executor {
             poll_limit: Cell::default(),
             tick_interval: None,
             timer: config.timer,
-            current_tag: Cell::new(TaskTag::NONE),
+            current_group: Cell::new(TaskGroup::NONE),
             reaping: Cell::new(false),
             doomed: Cell::new(false),
         };
@@ -262,7 +262,7 @@ impl Executor {
 
     /// Spawn a future onto the executor.
     ///
-    /// The task gets the [current tag](Self::current_tag).
+    /// The task gets the [current group](Self::current_group).
     #[track_caller]
     pub fn spawn<F: Future + 'static>(&self, fut: F) -> JoinHandle<F::Output> {
         self.spawn_at(fut, SpawnMeta::capture())
@@ -286,7 +286,7 @@ impl Executor {
             tracker,
             fut,
             meta,
-            self.current_tag.get(),
+            self.current_group.get(),
             self.reaping.get(),
         );
 
@@ -308,9 +308,9 @@ impl Executor {
         }
 
         let limit = self.poll_limit.get();
-        // Each poll makes the tag of the polled task current. Give the caller
-        // its own tag back afterwards.
-        let outer = self.current_tag.get();
+        // Each poll makes the group of the polled task current. Give the caller
+        // its own group back afterwards.
+        let outer = self.current_group.get();
         let more = if let Some(target) = self.tick_interval {
             let more = queue.has_hot();
             if more {
@@ -320,7 +320,7 @@ impl Executor {
         } else {
             self.run(queue, limit) == limit
         };
-        self.current_tag.set(outer);
+        self.current_group.set(outer);
 
         more && queue.has_hot()
     }
@@ -355,10 +355,10 @@ impl Executor {
 
     fn run(&self, queue: &TaskQueue, limit: u32) -> u32 {
         for polls in 0..limit {
-            let Some((id, task, tag)) = queue.pop_hot() else {
+            let Some((id, task, group)) = queue.pop_hot() else {
                 return polls;
             };
-            self.current_tag.set(tag);
+            self.current_group.set(group);
 
             // SAFETY: Only the owning executor polls this task. Completed
             // tasks are removed from the queue before they can be run again.
@@ -382,7 +382,7 @@ impl Executor {
         limit
     }
 
-    /// Drop the tasks marked by [`cancel_tagged`](Self::cancel_tagged).
+    /// Drop the tasks marked by [`cancel_group`](Self::cancel_group).
     #[cold]
     fn reap(&self, queue: &TaskQueue) {
         self.doomed.set(false);
@@ -409,30 +409,30 @@ impl Executor {
         self.reaping.set(reaping);
     }
 
-    /// Cancels every task tagged `tag`, and returns how many there are.
+    /// Cancels every task in `group`, and returns how many there are.
     ///
     /// This includes tasks waiting to be woken, and the calling task itself
-    /// if it has the tag. Their futures are not dropped right away but before
-    /// the executor polls anything else: when the current poll returns, or at
-    /// the start of the next [`tick`](Self::tick). Their [`JoinHandle`]s are
+    /// if it is in the group. Their futures are not dropped right away but
+    /// before the executor polls anything else: when the current poll returns,
+    /// or at the start of the next [`tick`](Self::tick). Their [`JoinHandle`]s are
     /// woken then and return [`JoinError::Cancelled`]. Tasks spawned by the
     /// destructors of these futures are cancelled as well. Tasks spawned
-    /// afterwards are not affected, even with the same tag.
+    /// afterwards are not affected, even in the same group.
     ///
     /// ```
-    /// use compio_executor::{Executor, TaskTag};
+    /// use compio_executor::{Executor, TaskGroup};
     ///
     /// let exe = Executor::new();
-    /// let task = exe.with_tag(TaskTag(1), || exe.spawn(std::future::pending::<()>()));
+    /// let task = exe.with_group(TaskGroup(1), || exe.spawn(std::future::pending::<()>()));
     /// exe.tick();
     ///
-    /// assert_eq!(exe.cancel_tagged(TaskTag(1)), 1);
+    /// assert_eq!(exe.cancel_group(TaskGroup(1)), 1);
     /// exe.tick();
     /// assert!(task.is_finished());
     /// assert_eq!(exe.num_alive_tasks(), 0);
     /// ```
-    pub fn cancel_tagged(&self, tag: TaskTag) -> usize {
-        let count = self.queue().doom_tagged(tag);
+    pub fn cancel_group(&self, group: TaskGroup) -> usize {
+        let count = self.queue().doom_group(group);
         if count != 0 {
             self.doomed.set(true);
             if let Some(waker) = &self.shared().waker {
@@ -443,30 +443,31 @@ impl Executor {
         count
     }
 
-    /// Returns the tag that a task spawned now gets.
+    /// Returns the group that a task spawned now gets.
     ///
-    /// This is the tag of the task being polled, inside
-    /// [`with_tag`](Self::with_tag) the tag passed to it, and
-    /// [`TaskTag::NONE`] otherwise.
-    pub fn current_tag(&self) -> TaskTag {
-        self.current_tag.get()
+    /// This is the group of the task being polled, inside
+    /// [`with_group`](Self::with_group) the group passed to it, and
+    /// [`TaskGroup::NONE`] otherwise.
+    pub fn current_group(&self) -> TaskGroup {
+        self.current_group.get()
     }
 
-    /// Runs `f` with `tag` as the [current tag](Self::current_tag), so that
-    /// the tasks it spawns, and in turn the tasks those spawn, carry `tag`.
+    /// Runs `f` with `group` as the [current group](Self::current_group), so
+    /// that the tasks it spawns, and in turn the tasks those spawn, join
+    /// `group`.
     ///
     /// ```
-    /// use compio_executor::{Executor, TaskTag};
+    /// use compio_executor::{Executor, TaskGroup};
     ///
     /// let exe = Executor::new();
-    /// exe.with_tag(TaskTag(1), || {
-    ///     assert_eq!(exe.current_tag(), TaskTag(1));
+    /// exe.with_group(TaskGroup(1), || {
+    ///     assert_eq!(exe.current_group(), TaskGroup(1));
     ///     exe.spawn(async {}).detach();
     /// });
-    /// assert_eq!(exe.current_tag(), TaskTag::NONE);
+    /// assert_eq!(exe.current_group(), TaskGroup::NONE);
     /// ```
-    pub fn with_tag<R>(&self, tag: TaskTag, f: impl FnOnce() -> R) -> R {
-        struct Restore<'a>(&'a Cell<TaskTag>, TaskTag);
+    pub fn with_group<R>(&self, group: TaskGroup, f: impl FnOnce() -> R) -> R {
+        struct Restore<'a>(&'a Cell<TaskGroup>, TaskGroup);
 
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
@@ -474,7 +475,7 @@ impl Executor {
             }
         }
 
-        let _restore = Restore(&self.current_tag, self.current_tag.replace(tag));
+        let _restore = Restore(&self.current_group, self.current_group.replace(group));
         f()
     }
 

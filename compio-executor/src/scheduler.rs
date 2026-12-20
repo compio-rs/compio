@@ -5,7 +5,7 @@ use std::{
 
 use slotmap::{Key, KeyData};
 
-use crate::{TaskTag, queue::TaskId};
+use crate::{TaskGroup, queue::TaskId};
 
 /// The identity of a live task within one executor.
 ///
@@ -41,8 +41,8 @@ impl From<TaskKey> for TaskId {
 pub struct Runnable {
     /// The task.
     pub key: TaskKey,
-    /// The tag of the task.
-    pub tag: TaskTag,
+    /// The group of the task.
+    pub group: TaskGroup,
 }
 
 /// Decides the order in which runnable tasks are polled.

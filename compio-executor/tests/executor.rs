@@ -7,7 +7,7 @@ use std::{
 
 use compio_executor::{
     Executor, ExecutorConfig, JoinError, JoinHandle, Runnable, Scheduler, SchedulerFactory,
-    TaskKey, TaskTag, Timer,
+    TaskGroup, TaskKey, Timer,
 };
 
 std::thread_local! {
@@ -433,7 +433,7 @@ fn test_clear_with_spawn_on_drop() {
 }
 
 #[test]
-fn test_tag_is_inherited_by_spawned_tasks() {
+fn test_group_is_inherited_by_spawned_tasks() {
     setup_log();
 
     let exe = std::rc::Rc::new(Executor::new());
@@ -441,68 +441,68 @@ fn test_tag_is_inherited_by_spawned_tasks() {
 
     let task = {
         let (exe2, seen) = (exe.clone(), seen.clone());
-        exe.with_tag(TaskTag(7), || {
+        exe.with_group(TaskGroup(7), || {
             exe.spawn(async move {
-                seen.borrow_mut().push(("parent", exe2.current_tag()));
+                seen.borrow_mut().push(("parent", exe2.current_group()));
                 let exe3 = exe2.clone();
                 let seen2 = seen.clone();
                 let child = exe2.spawn(async move {
-                    seen2.borrow_mut().push(("child", exe3.current_tag()));
-                    // A nested scope overrides the inherited tag.
+                    seen2.borrow_mut().push(("child", exe3.current_group()));
+                    // A nested scope overrides the inherited group.
                     let seen3 = seen2.clone();
                     let exe4 = exe3.clone();
-                    exe3.with_tag(TaskTag(9), || {
+                    exe3.with_group(TaskGroup(9), || {
                         exe3.spawn(async move {
-                            seen3.borrow_mut().push(("other", exe4.current_tag()));
+                            seen3.borrow_mut().push(("other", exe4.current_group()));
                         })
                     })
                     .await
                     .unwrap();
-                    seen2.borrow_mut().push(("child", exe3.current_tag()));
+                    seen2.borrow_mut().push(("child", exe3.current_group()));
                 });
                 child.await.unwrap();
             })
         })
     };
-    let untagged = {
+    let ungrouped = {
         let (exe2, seen) = (exe.clone(), seen.clone());
         exe.spawn(async move {
-            seen.borrow_mut().push(("untagged", exe2.current_tag()));
+            seen.borrow_mut().push(("ungrouped", exe2.current_group()));
         })
     };
-    assert_eq!(exe.current_tag(), TaskTag::NONE);
+    assert_eq!(exe.current_group(), TaskGroup::NONE);
 
     let cx = &mut Context::from_waker(Waker::noop());
     let mut task = pin!(task);
     while task.as_mut().poll(cx).is_pending() {
         exe.tick();
-        // The caller's tag is restored after every tick.
-        assert_eq!(exe.current_tag(), TaskTag::NONE);
+        // The caller's group is restored after every tick.
+        assert_eq!(exe.current_group(), TaskGroup::NONE);
     }
-    drop(untagged);
+    drop(ungrouped);
 
     let mut seen = seen.take();
     seen.sort();
     assert_eq!(
         seen,
         [
-            ("child", TaskTag(7)),
-            ("child", TaskTag(7)),
-            ("other", TaskTag(9)),
-            ("parent", TaskTag(7)),
-            ("untagged", TaskTag::NONE),
+            ("child", TaskGroup(7)),
+            ("child", TaskGroup(7)),
+            ("other", TaskGroup(9)),
+            ("parent", TaskGroup(7)),
+            ("ungrouped", TaskGroup::NONE),
         ]
     );
 }
 
 #[test]
-fn test_with_tag_restores_on_unwind() {
+fn test_with_group_restores_on_unwind() {
     let exe = Executor::new();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        exe.with_tag(TaskTag(3), || panic!("boom"))
+        exe.with_group(TaskGroup(3), || panic!("boom"))
     }));
     assert!(res.is_err());
-    assert_eq!(exe.current_tag(), TaskTag::NONE);
+    assert_eq!(exe.current_group(), TaskGroup::NONE);
 }
 
 /// Sets a flag when dropped.
@@ -515,14 +515,14 @@ impl Drop for DropFlag {
 }
 
 #[test]
-fn test_cancel_tagged_drops_only_tagged_tasks() {
+fn test_cancel_group_drops_only_that_group() {
     setup_log();
 
     let exe = std::rc::Rc::new(Executor::new());
     let parked_dropped = std::rc::Rc::new(Cell::new(false));
     let queued_dropped = std::rc::Rc::new(Cell::new(false));
 
-    let (parked, queued, child) = exe.with_tag(TaskTag(1), || {
+    let (parked, queued, child) = exe.with_group(TaskGroup(1), || {
         let guard = DropFlag(parked_dropped.clone());
         let parked = exe.spawn(async move {
             let _guard = guard;
@@ -535,29 +535,29 @@ fn test_cancel_tagged_drops_only_tagged_tasks() {
                 yield_now().await;
             }
         });
-        // Spawned from inside a tagged task, so it inherits the tag.
+        // Spawned from inside a grouped task, so it inherits the group.
         let inner = exe.clone();
         let child =
             exe.spawn(async move { inner.spawn(std::future::pending::<()>()).await.unwrap_err() });
         (parked, queued, child)
     });
-    let other = exe.with_tag(TaskTag(2), || {
+    let other = exe.with_group(TaskGroup(2), || {
         exe.spawn(async {
             loop {
                 yield_now().await;
             }
         })
     });
-    // Waits for a killed task from outside the tag.
+    // Waits for a killed task from outside the group.
     let waiter = exe.spawn(async move { parked.await.unwrap_err() });
 
     exe.tick();
     assert_eq!(exe.num_alive_tasks(), 6);
     assert!(!parked_dropped.get() && !queued_dropped.get());
 
-    assert_eq!(exe.cancel_tagged(TaskTag(1)), 4);
+    assert_eq!(exe.cancel_group(TaskGroup(1)), 4);
     // Cancelling twice marks nothing new.
-    assert_eq!(exe.cancel_tagged(TaskTag(1)), 0);
+    assert_eq!(exe.cancel_group(TaskGroup(1)), 0);
     // Deferred until the executor runs again.
     assert!(!parked_dropped.get());
     assert!(exe.has_task());
@@ -594,29 +594,29 @@ fn block_on_local<F: Future>(exe: &Executor, f: F) -> F::Output {
 }
 
 #[test]
-fn test_cancel_tagged_from_inside_the_task() {
+fn test_cancel_group_from_inside_the_task() {
     setup_log();
 
     let exe = std::rc::Rc::new(Executor::new());
     let after = std::rc::Rc::new(Cell::new(false));
 
-    // A task that kills its own tag is dropped once its poll returns.
+    // A task that kills its own group is dropped once its poll returns.
     let suicide = {
         let (inner, after) = (exe.clone(), after.clone());
-        exe.with_tag(TaskTag(1), || {
+        exe.with_group(TaskGroup(1), || {
             exe.spawn(async move {
-                assert_eq!(inner.cancel_tagged(TaskTag(1)), 1);
+                assert_eq!(inner.cancel_group(TaskGroup(1)), 1);
                 yield_now().await;
                 after.set(true);
             })
         })
     };
-    // A task that kills its own tag and completes in the same poll completes.
+    // A task that kills its own group and completes in the same poll completes.
     let finisher = {
         let inner = exe.clone();
-        exe.with_tag(TaskTag(2), || {
+        exe.with_group(TaskGroup(2), || {
             exe.spawn(async move {
-                inner.cancel_tagged(TaskTag(2));
+                inner.cancel_group(TaskGroup(2));
                 42
             })
         })
@@ -634,7 +634,7 @@ fn test_cancel_tagged_from_inside_the_task() {
 }
 
 #[test]
-fn test_cancel_tagged_kills_tasks_spawned_by_destructors() {
+fn test_cancel_group_kills_tasks_spawned_by_destructors() {
     setup_log();
 
     struct SpawnOnDrop(std::rc::Rc<Executor>, std::rc::Rc<Cell<bool>>);
@@ -653,7 +653,7 @@ fn test_cancel_tagged_kills_tasks_spawned_by_destructors() {
     let exe = std::rc::Rc::new(Executor::new());
     let ran = std::rc::Rc::new(Cell::new(false));
     let guard = SpawnOnDrop(exe.clone(), ran.clone());
-    exe.with_tag(TaskTag(1), || {
+    exe.with_group(TaskGroup(1), || {
         exe.spawn(async move {
             let _guard = guard;
             std::future::pending::<()>().await
@@ -662,7 +662,7 @@ fn test_cancel_tagged_kills_tasks_spawned_by_destructors() {
     });
     exe.tick();
 
-    exe.cancel_tagged(TaskTag(1));
+    exe.cancel_group(TaskGroup(1));
     exe.tick();
     exe.tick();
     assert!(!ran.get());
@@ -670,7 +670,7 @@ fn test_cancel_tagged_kills_tasks_spawned_by_destructors() {
 }
 
 #[test]
-fn test_cancel_tagged_wakes_the_driver() {
+fn test_cancel_group_wakes_the_driver() {
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -689,25 +689,25 @@ fn test_cancel_tagged_wakes_the_driver() {
         waker: Some(Waker::from(count.clone())),
         ..Default::default()
     });
-    let task = exe.with_tag(TaskTag(1), || exe.spawn(std::future::pending::<()>()));
+    let task = exe.with_group(TaskGroup(1), || exe.spawn(std::future::pending::<()>()));
     exe.tick();
     let before = count.0.load(Ordering::Relaxed);
 
-    assert_eq!(exe.cancel_tagged(TaskTag(2)), 0);
+    assert_eq!(exe.cancel_group(TaskGroup(2)), 0);
     assert_eq!(count.0.load(Ordering::Relaxed), before);
-    assert_eq!(exe.cancel_tagged(TaskTag(1)), 1);
+    assert_eq!(exe.cancel_group(TaskGroup(1)), 1);
     assert_eq!(count.0.load(Ordering::Relaxed), before + 1);
     exe.tick();
     assert!(task.is_finished());
 }
 
 #[test]
-fn test_cancel_tagged_with_waker_on_another_thread() {
+fn test_cancel_group_with_waker_on_another_thread() {
     setup_log();
 
     let exe = Executor::new();
     let (tx, rx) = std::sync::mpsc::channel::<Waker>();
-    let task = exe.with_tag(TaskTag(1), || {
+    let task = exe.with_group(TaskGroup(1), || {
         exe.spawn(std::future::poll_fn(move |cx| {
             tx.send(cx.waker().clone()).unwrap();
             Poll::<()>::Pending
@@ -716,7 +716,7 @@ fn test_cancel_tagged_with_waker_on_another_thread() {
     exe.tick();
     let waker = rx.recv().unwrap();
 
-    exe.cancel_tagged(TaskTag(1));
+    exe.cancel_group(TaskGroup(1));
     exe.tick();
     assert_eq!(exe.num_alive_tasks(), 0);
 
@@ -736,7 +736,7 @@ fn test_cancel_tagged_with_waker_on_another_thread() {
     assert!(!exe.tick());
 }
 
-type SchedLog = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, TaskKey, TaskTag)>>>;
+type SchedLog = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, TaskKey, TaskGroup)>>>;
 
 /// Polls the most recently scheduled task first, and records what it sees.
 #[derive(Default)]
@@ -750,7 +750,7 @@ impl Scheduler for Lifo {
         self.log
             .lock()
             .unwrap()
-            .push(("schedule", task.key, task.tag));
+            .push(("schedule", task.key, task.group));
         self.stack.push(task.key);
     }
 
@@ -762,7 +762,7 @@ impl Scheduler for Lifo {
         self.log
             .lock()
             .unwrap()
-            .push(("remove", key, TaskTag::NONE));
+            .push(("remove", key, TaskGroup::NONE));
     }
 }
 
@@ -790,7 +790,7 @@ fn test_scheduler_order_is_honoured() {
     let mut handles = Vec::new();
     for i in 0..3u64 {
         let order = order.clone();
-        handles.push(exe.with_tag(TaskTag(i + 1), || {
+        handles.push(exe.with_group(TaskGroup(i + 1), || {
             exe.spawn(async move {
                 order.borrow_mut().push((i, 0));
                 yield_now().await;
@@ -809,20 +809,20 @@ fn test_scheduler_order_is_honoured() {
     assert!(handles.iter().all(|h| h.is_finished()));
     assert_eq!(exe.num_alive_tasks(), 0);
 
-    // Every runnable task and its tag was handed to the scheduler, and every
+    // Every runnable task and its group was handed to the scheduler, and every
     // task was removed once finished.
     let log = log.lock().unwrap();
     let scheduled = log.iter().filter(|e| e.0 == "schedule").count();
     let removed = log.iter().filter(|e| e.0 == "remove").count();
     assert_eq!(scheduled, 6);
     assert_eq!(removed, 3);
-    let tags: Vec<_> = log
+    let groups: Vec<_> = log
         .iter()
         .filter(|e| e.0 == "schedule")
         .map(|e| e.2)
         .take(3)
         .collect();
-    assert_eq!(tags, [TaskTag(1), TaskTag(2), TaskTag(3)]);
+    assert_eq!(groups, [TaskGroup(1), TaskGroup(2), TaskGroup(3)]);
 }
 
 #[test]
@@ -837,7 +837,7 @@ fn test_scheduler_skips_tasks_that_left() {
         exe.spawn(async move { ran.set(ran.get() + 1) })
     };
     // Queued but killed and cancelled before it ever runs.
-    let killed = exe.with_tag(TaskTag(1), || {
+    let killed = exe.with_group(TaskGroup(1), || {
         let ran = ran.clone();
         exe.spawn(async move { ran.set(ran.get() + 10) })
     });
@@ -846,7 +846,7 @@ fn test_scheduler_skips_tasks_that_left() {
         exe.spawn(async move { ran.set(ran.get() + 100) })
     };
     drop(dropped);
-    exe.cancel_tagged(TaskTag(1));
+    exe.cancel_group(TaskGroup(1));
     assert!(exe.has_task());
 
     while exe.tick() {}
@@ -939,18 +939,18 @@ fn seeded_executor(seed: u64) -> Executor {
     })
 }
 
-/// Runs four "processes" (tags), each with two tasks that yield a few times,
+/// Runs four groups, each with two tasks that yield a few times,
 /// and returns the order in which the steps ran.
 fn seeded_run(seed: u64) -> Vec<(u64, u64, u64)> {
     let exe = seeded_executor(seed);
     let order = std::rc::Rc::new(RefCell::new(Vec::new()));
-    for process in 0..4u64 {
-        exe.with_tag(TaskTag(process + 1), || {
+    for group in 0..4u64 {
+        exe.with_group(TaskGroup(group + 1), || {
             for task in 0..2u64 {
                 let order = order.clone();
                 exe.spawn(async move {
                     for step in 0..3u64 {
-                        order.borrow_mut().push((process, task, step));
+                        order.borrow_mut().push((group, task, step));
                         yield_now().await;
                     }
                 })
@@ -975,11 +975,11 @@ fn test_seeded_scheduler_is_reproducible() {
     // simulation explore orders.
     assert_ne!(first, seeded_run(7));
     // Each task still runs its own steps in order.
-    for process in 0..4 {
+    for group in 0..4 {
         for task in 0..2 {
             let steps: Vec<_> = first
                 .iter()
-                .filter(|e| e.0 == process && e.1 == task)
+                .filter(|e| e.0 == group && e.1 == task)
                 .map(|e| e.2)
                 .collect();
             assert_eq!(steps, [0, 1, 2]);
@@ -988,18 +988,18 @@ fn test_seeded_scheduler_is_reproducible() {
 }
 
 #[test]
-fn test_cancel_tagged_drops_a_process() {
+fn test_cancel_group_leaves_other_groups_running() {
     setup_log();
 
-    // Four "processes", each a tag with two tasks that never finish on their
+    // Four groups, each with two tasks that never finish on their
     // own, run under the seeded scheduler.
     let exe = seeded_executor(42);
     let dropped: Vec<_> = (0..4)
         .map(|_| std::rc::Rc::new(Cell::new(0usize)))
         .collect();
     let mut handles = Vec::new();
-    for (process, dropped) in dropped.iter().enumerate() {
-        exe.with_tag(TaskTag(process as u64 + 1), || {
+    for (group, dropped) in dropped.iter().enumerate() {
+        exe.with_group(TaskGroup(group as u64 + 1), || {
             for _ in 0..2 {
                 let guard = DropCount(dropped.clone());
                 handles.push(exe.spawn(async move {
@@ -1015,9 +1015,9 @@ fn test_cancel_tagged_drops_a_process() {
         exe.tick();
     }
 
-    // "Crash" process 3: both of its tasks are dropped at once, the others
+    // Cancel group 3: both of its tasks are dropped at once, the others
     // keep running.
-    assert_eq!(exe.cancel_tagged(TaskTag(3)), 2);
+    assert_eq!(exe.cancel_group(TaskGroup(3)), 2);
     exe.tick();
     let counts: Vec<_> = dropped.iter().map(|d| d.get()).collect();
     assert_eq!(counts, [0, 0, 2, 0]);
