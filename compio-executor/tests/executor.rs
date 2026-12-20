@@ -887,3 +887,155 @@ fn test_scheduler_with_cross_thread_wake() {
         .count();
     assert_eq!(scheduled, 2);
 }
+
+/// Polls a random runnable task, chosen by a small seeded PRNG (xorshift64*).
+///
+/// This is the kind of scheduler a deterministic simulation installs: the
+/// order looks random, but the same seed always gives the same order.
+struct Seeded {
+    state: u64,
+    runnable: Vec<TaskKey>,
+}
+
+impl Seeded {
+    fn new(seed: u64) -> Self {
+        Self {
+            // xorshift must not start from zero.
+            state: seed | 1,
+            runnable: Vec::new(),
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state ^= self.state >> 12;
+        self.state ^= self.state << 25;
+        self.state ^= self.state >> 27;
+        self.state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+}
+
+impl Scheduler for Seeded {
+    fn schedule(&mut self, task: Runnable) {
+        self.runnable.push(task.key);
+    }
+
+    fn next(&mut self) -> Option<TaskKey> {
+        if self.runnable.is_empty() {
+            return None;
+        }
+        let i = (self.next_u64() % self.runnable.len() as u64) as usize;
+        Some(self.runnable.swap_remove(i))
+    }
+
+    fn remove(&mut self, key: TaskKey) {
+        self.runnable.retain(|k| *k != key);
+    }
+}
+
+fn seeded_executor(seed: u64) -> Executor {
+    Executor::with_config(ExecutorConfig {
+        scheduler: Some(SchedulerFactory::new(move || Box::new(Seeded::new(seed)))),
+        ..Default::default()
+    })
+}
+
+/// Runs four "processes" (tags), each with two tasks that yield a few times,
+/// and returns the order in which the steps ran.
+fn seeded_run(seed: u64) -> Vec<(u64, u64, u64)> {
+    let exe = seeded_executor(seed);
+    let order = std::rc::Rc::new(RefCell::new(Vec::new()));
+    for process in 0..4u64 {
+        exe.with_tag(TaskTag(process + 1), || {
+            for task in 0..2u64 {
+                let order = order.clone();
+                exe.spawn(async move {
+                    for step in 0..3u64 {
+                        order.borrow_mut().push((process, task, step));
+                        yield_now().await;
+                    }
+                })
+                .detach();
+            }
+        });
+    }
+    while exe.tick() {}
+    assert_eq!(exe.num_alive_tasks(), 0);
+    order.take()
+}
+
+#[test]
+fn test_seeded_scheduler_is_reproducible() {
+    setup_log();
+
+    let first = seeded_run(42);
+    assert_eq!(first.len(), 4 * 2 * 3);
+    // The same seed gives the same interleaving, run after run.
+    assert_eq!(first, seeded_run(42));
+    // Another seed gives another interleaving, which is what lets a
+    // simulation explore orders.
+    assert_ne!(first, seeded_run(7));
+    // Each task still runs its own steps in order.
+    for process in 0..4 {
+        for task in 0..2 {
+            let steps: Vec<_> = first
+                .iter()
+                .filter(|e| e.0 == process && e.1 == task)
+                .map(|e| e.2)
+                .collect();
+            assert_eq!(steps, [0, 1, 2]);
+        }
+    }
+}
+
+#[test]
+fn test_cancel_tagged_drops_a_process() {
+    setup_log();
+
+    // Four "processes", each a tag with two tasks that never finish on their
+    // own, run under the seeded scheduler.
+    let exe = seeded_executor(42);
+    let dropped: Vec<_> = (0..4)
+        .map(|_| std::rc::Rc::new(Cell::new(0usize)))
+        .collect();
+    let mut handles = Vec::new();
+    for (process, dropped) in dropped.iter().enumerate() {
+        exe.with_tag(TaskTag(process as u64 + 1), || {
+            for _ in 0..2 {
+                let guard = DropCount(dropped.clone());
+                handles.push(exe.spawn(async move {
+                    let _guard = guard;
+                    loop {
+                        yield_now().await;
+                    }
+                }));
+            }
+        });
+    }
+    for _ in 0..5 {
+        exe.tick();
+    }
+
+    // "Crash" process 3: both of its tasks are dropped at once, the others
+    // keep running.
+    assert_eq!(exe.cancel_tagged(TaskTag(3)), 2);
+    exe.tick();
+    let counts: Vec<_> = dropped.iter().map(|d| d.get()).collect();
+    assert_eq!(counts, [0, 0, 2, 0]);
+    assert_eq!(exe.num_alive_tasks(), 6);
+    for (i, handle) in handles.iter().enumerate() {
+        assert_eq!(handle.is_finished(), i / 2 == 2);
+    }
+
+    drop(handles);
+    exe.tick();
+    assert_eq!(exe.num_alive_tasks(), 0);
+}
+
+/// Counts how many guards were dropped.
+struct DropCount(std::rc::Rc<Cell<usize>>);
+
+impl Drop for DropCount {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() + 1);
+    }
+}
