@@ -90,6 +90,14 @@ pub(crate) struct CMsgIter {
 }
 
 impl CMsgIter {
+    /// An iterator over a buffer that holds no control message.
+    pub(crate) fn empty() -> Self {
+        Self {
+            len: 0,
+            offset: None,
+        }
+    }
+
     pub(crate) fn new(ptr: *const u8, len: usize) -> Self {
         assert!(len >= unsafe { CMSG_SPACE(0) as _ }, "buffer too short");
         assert!(ptr.cast::<cmsghdr>().is_aligned(), "misaligned buffer");
