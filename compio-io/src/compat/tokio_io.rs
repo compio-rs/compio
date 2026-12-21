@@ -51,6 +51,7 @@ impl<S: AsyncRead + Unpin + 'static> tokio::io::AsyncBufRead for AsyncReadStream
         futures_util::AsyncBufRead::poll_fill_buf(self, cx)
     }
 
+    #[track_caller]
     fn consume(self: Pin<&mut Self>, amt: usize) {
         futures_util::AsyncBufRead::consume(self, amt)
     }
@@ -97,6 +98,7 @@ where
         futures_util::AsyncBufRead::poll_fill_buf(self, cx)
     }
 
+    #[track_caller]
     fn consume(self: Pin<&mut Self>, amt: usize) {
         futures_util::AsyncBufRead::consume(self, amt)
     }
