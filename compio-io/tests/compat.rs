@@ -1,8 +1,18 @@
-use std::io::{Cursor, Read};
+use std::{
+    future::poll_fn,
+    io::{self, Cursor, Read},
+    mem,
+    pin::{Pin, pin},
+    task::{Context, Poll, Waker},
+};
 
-use compio_io::compat::{AsyncReadStream, AsyncWriteStream, SyncStream};
+use compio_buf::{BufResult, IoBuf};
+use compio_io::{
+    AsyncWrite,
+    compat::{AsyncReadStream, AsyncWriteStream, SyncStream},
+};
 use futures_executor::block_on;
-use futures_util::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use futures_util::{AsyncBufReadExt, AsyncReadExt, AsyncWrite as _, AsyncWriteExt};
 
 #[test]
 fn async_compat_read() {
@@ -100,4 +110,108 @@ fn sync_stream_into_parts_keeps_unread_buffer() {
 
     let (_, remaining) = stream.into_parts();
     assert_eq!(remaining, b"llo");
+}
+
+#[derive(Debug, Default)]
+struct YieldingFlushWriter {
+    written: Vec<u8>,
+    flushes: usize,
+    fail_second_flush: bool,
+    closed: bool,
+}
+
+impl AsyncWrite for YieldingFlushWriter {
+    async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+        let bytes = buf.as_init();
+        self.written.extend_from_slice(bytes);
+        BufResult(Ok(bytes.len()), buf)
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        let mut yielded = false;
+        poll_fn(|cx| {
+            if mem::replace(&mut yielded, true) {
+                Poll::Ready(())
+            } else {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await;
+        self.flushes += 1;
+        if self.fail_second_flush && self.flushes == 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "second flush failed",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        self.closed = true;
+        Ok(())
+    }
+}
+
+fn buffer_during_pending_flush(mut stream: Pin<&mut AsyncWriteStream<YieldingFlushWriter>>) {
+    let cx = &mut Context::from_waker(Waker::noop());
+    assert!(matches!(
+        stream.as_mut().poll_write(cx, b"hello"),
+        Poll::Ready(Ok(5))
+    ));
+    assert!(stream.as_mut().poll_flush(cx).is_pending());
+    assert!(matches!(
+        stream.as_mut().poll_write(cx, b" world"),
+        Poll::Ready(Ok(6))
+    ));
+}
+
+#[test]
+fn async_compat_flush_drains_writes_during_pending_flush() {
+    let mut stream = pin!(AsyncWriteStream::new(YieldingFlushWriter::default()));
+    buffer_during_pending_flush(stream.as_mut());
+
+    block_on(stream.flush()).unwrap();
+    assert_eq!(stream.get_ref().written, b"hello world");
+    assert_eq!(stream.get_ref().flushes, 2);
+}
+
+#[test]
+fn async_compat_close_drains_writes_during_pending_flush() {
+    let mut stream = pin!(AsyncWriteStream::new(YieldingFlushWriter::default()));
+    buffer_during_pending_flush(stream.as_mut());
+
+    block_on(stream.close()).unwrap();
+    assert_eq!(stream.get_ref().written, b"hello world");
+    assert_eq!(stream.get_ref().flushes, 2);
+    assert!(stream.get_ref().closed);
+}
+
+#[test]
+fn async_compat_flush_propagates_second_iteration_error() {
+    let mut stream = pin!(AsyncWriteStream::new(YieldingFlushWriter {
+        fail_second_flush: true,
+        ..YieldingFlushWriter::default()
+    }));
+    buffer_during_pending_flush(stream.as_mut());
+
+    let err = block_on(stream.flush()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!(stream.get_ref().written, b"hello world");
+}
+
+#[test]
+fn async_compat_flush_drains_trailing_write_after_auto_flush() {
+    block_on(async {
+        let mut stream = pin!(AsyncWriteStream::with_capacity(
+            8,
+            YieldingFlushWriter::default()
+        ));
+        stream.write_all(b"hello!").await.unwrap();
+        stream.write_all(b" world").await.unwrap();
+        stream.flush().await.unwrap();
+        assert_eq!(stream.get_ref().written, b"hello! world");
+        assert_eq!(stream.get_ref().flushes, 2);
+    })
 }
