@@ -83,11 +83,14 @@ impl TimerRuntime {
 
     /// Wake all the timer futures that have reached their deadline.
     pub fn wake(&mut self) {
-        if self.wheel.is_empty() {
+        let Some((first, _)) = self.wheel.first_key_value() else {
+            return;
+        };
+        let now = Instant::now();
+        // Avoid allocating a new tree on every I/O wake between deadlines.
+        if first.deadline > now {
             return;
         }
-
-        let now = Instant::now();
 
         let pending = self.wheel.split_off(&TimerKey {
             deadline: now,
