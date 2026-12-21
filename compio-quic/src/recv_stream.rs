@@ -700,4 +700,10 @@ pub(crate) mod h3_impl {
             u64::from(self.stream).try_into().unwrap()
         }
     }
+
+    impl quic::Is0rtt for RecvStream {
+        fn is_0rtt(&self) -> bool {
+            self.is_0rtt
+        }
+    }
 }

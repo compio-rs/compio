@@ -519,7 +519,8 @@ pub(crate) mod h3_impl {
             Ok(())
         }
 
-        fn poll_finish(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+        fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+            ready!(self.poll_ready(cx))?;
             Poll::Ready(
                 self.inner
                     .finish()
