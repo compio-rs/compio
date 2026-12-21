@@ -123,7 +123,7 @@ impl FdQueue {
 
 /// Low-level driver of polling.
 pub(crate) struct Driver {
-    events: Events,
+    events: Option<Events>,
     notify: Arc<Notify>,
     registry: HashMap<RawFd, FdQueue>,
     pool: AsyncifyPool,
@@ -146,7 +146,7 @@ impl Driver {
         let (completed_tx, completed_rx) = flume::unbounded();
 
         Ok(Self {
-            events,
+            events: Some(events),
             notify,
             registry: HashMap::new(),
             pool: builder.create_or_get_thread_pool(),
@@ -171,11 +171,16 @@ impl Driver {
     where
         F: FnOnce(&mut Self, &mut Events) -> R,
     {
-        let mut events = std::mem::take(&mut self.events);
+        // Events::default allocates a new platform event array. Leave the
+        // slot empty while dispatching instead of replacing that array.
+        let mut events = self
+            .events
+            .take()
+            .expect("events initialized before dispatch");
         let res = f(self, &mut events);
         // Clear the notification state to avoid empty loops.
         self.notify.set_awake();
-        self.events = events;
+        self.events = Some(events);
         res
     }
 
@@ -452,10 +457,12 @@ impl Driver {
         }
         // We need to poll the poller first to make sure it handles the internal notify
         // event (if any).
-        self.events.clear();
-        self.notify.poll.wait(&mut self.events, timeout)?;
+        // Recreate the buffer only if a previous dispatch unwound.
+        let events = self.events.get_or_insert_with(Events::new);
+        events.clear();
+        self.notify.poll.wait(events, timeout)?;
         self.notify.set_awake();
-        if self.events.is_empty() {
+        if events.is_empty() {
             if self.poll_completed() {
                 return Ok(());
             }
