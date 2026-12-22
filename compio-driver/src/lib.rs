@@ -277,7 +277,7 @@ impl Proactor {
         extra: Extra,
     ) -> PushEntry<Key<T>, BufResult<usize, T>> {
         let driver_type = self.driver_type();
-        if !extra.is_for(driver_type) {
+        if extra.driver_type() != driver_type {
             let err = io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "`Extra` was created for another driver type",

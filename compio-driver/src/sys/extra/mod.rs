@@ -52,13 +52,20 @@ impl Extra {
         driver.default_extra().into()
     }
 
-    /// Whether this was created for a driver of type `driver`. Only the fusion
-    /// driver has more than one type, so it is the only one that can mismatch.
-    #[allow(unused_variables)]
-    pub(crate) fn is_for(&self, driver: crate::DriverType) -> bool {
+    /// The type of the driver this was created for.
+    pub(crate) fn driver_type(&self) -> DriverType {
         cfg_select! {
-            fusion => self.is_iour() == driver.is_iouring(),
-            _ => true,
+            windows => DriverType::IOCP,
+            fusion => {
+                if self.is_iour() {
+                    DriverType::IoUring
+                } else {
+                    DriverType::Poll
+                }
+            }
+            io_uring => DriverType::IoUring,
+            polling => DriverType::Poll,
+            stub => crate::sys::pal::stub_unimpl(),
         }
     }
 
@@ -239,4 +246,4 @@ macro_rules! iour_only {
 
 use iour_only;
 
-use crate::Driver;
+use crate::{Driver, DriverType};
