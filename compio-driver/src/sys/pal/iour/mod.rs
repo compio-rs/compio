@@ -218,12 +218,8 @@ fn is_recv_ioprio_supported(ioprio: u16, len: u32) -> bool {
 
         let mut buffer = [0u8; 1];
         let len = if pool { len } else { buffer.len() as _ };
-        let mut entry = io_uring::opcode::Recv::new(
-            Fd(server.as_raw_fd()),
-            buffer.as_mut_ptr(),
-            len,
-        )
-        .build();
+        let mut entry =
+            io_uring::opcode::Recv::new(Fd(server.as_raw_fd()), buffer.as_mut_ptr(), len).build();
         if pool {
             entry = entry.flags(Flags::BUFFER_SELECT);
         }
@@ -255,9 +251,8 @@ fn is_recv_ioprio_supported(ioprio: u16, len: u32) -> bool {
         LazyLock::new(|| is_supported(IORING_RECV_MULTISHOT as u16, true, 0).unwrap_or_default());
     // Multishot RECV with a per-invocation nonzero length cap is supported
     // since 6.17.
-    static MULTISHOT_NONZERO_LEN: LazyLock<bool> = LazyLock::new(|| {
-        is_supported(IORING_RECV_MULTISHOT as u16, true, 1).unwrap_or_default()
-    });
+    static MULTISHOT_NONZERO_LEN: LazyLock<bool> =
+        LazyLock::new(|| is_supported(IORING_RECV_MULTISHOT as u16, true, 1).unwrap_or_default());
 
     let mut res = true;
     if (ioprio & IORING_RECVSEND_POLL_FIRST as u16) != 0 {
