@@ -91,7 +91,7 @@ impl<'a> Remote<'a> {
         debug_assert!(state.has_result() || state.is_cancelled() || !state.is_completed());
 
         if state.has_result() {
-            header.state.set_has_result::<Strong, false>();
+            header.state.detach();
 
             let mut res = MaybeUninit::<PanicResult<T>>::uninit();
             let target = NonNull::from_mut(&mut res).cast();

@@ -3,10 +3,8 @@ use std::{
     fmt::Display,
     io,
     marker::PhantomData,
-    mem::ManuallyDrop,
     panic::resume_unwind,
     pin::Pin,
-    ptr,
     task::{Context, Poll},
 };
 
@@ -50,8 +48,10 @@ impl<T> JoinHandle<T> {
     }
 
     /// Detach the task to let it run in the background.
-    pub fn detach(self) {
-        unsafe { ptr::drop_in_place(&raw mut ManuallyDrop::new(self).task) };
+    pub fn detach(mut self) {
+        if let Some(task) = self.task.take() {
+            task.detach();
+        }
     }
 
     /// Returns true if this JoinHandle has been finalized, either because
@@ -134,6 +134,10 @@ impl<T> Future for JoinHandle<T> {
         unsafe { task.poll(cx) }.map(|res| {
             trace!("Poll ready");
 
+            if res.is_none() {
+                // Cancellation can race with a final poll that returns Ready.
+                self.task.as_ref().unwrap().detach();
+            }
             self.task = None;
 
             match res {

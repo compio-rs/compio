@@ -242,9 +242,17 @@ impl Task {
         instrument!(compio_log::Level::TRACE,"Task::cancel", id = ?header.id, drop_result);
 
         self.schedule();
-        let state = header.state.set_cancelled();
-        if drop_result && state.has_result() {
-            header.state.set_has_result::<Strong, false>();
+        header.state.set_cancelled();
+        if drop_result {
+            self.detach();
+        }
+    }
+
+    pub(crate) fn detach(&self) {
+        let header = self.header();
+        if header.state.detach().has_result() {
+            // SAFETY: Only the join handle can detach. Completion published
+            // the result before we detached, so the executor left it for us.
             unsafe { (header.vtable.drop_future)(self.0, true) }
         }
     }
@@ -275,6 +283,12 @@ impl Task {
             if res.is_ready() {
                 debug!("Task finished");
                 let state = header.state.finish_running();
+                if !state.is_joinable() {
+                    // SAFETY: The handle relinquished the result before we
+                    // published it. Only the executor can access it now.
+                    unsafe { (header.vtable.drop_future)(self.0, true) };
+                    return Poll::Ready(());
+                }
 
                 trace!(?state, "Try to wake up JoinHandle");
 
@@ -433,12 +447,7 @@ impl Drop for Task {
         debug_assert!(!state.is_setting_waker());
         debug_assert!(!state.has_waker());
 
-        // If the result is still present, drop it now
-        // This happens when JoinHandle was dropped/detached without taking the
-        // result
-        if state.has_result() {
-            unsafe { (header.vtable.drop_future)(self.0, true) };
-        }
+        debug_assert!(!state.has_result());
 
         trace!("Task deallocated");
         // SAFETY: We have checked that the reference count is 0, so no other
