@@ -95,6 +95,9 @@ pub fn is_op_supported(desc: impl Into<OpDesc>) -> bool {
 
 fn is_accept_ioprio_supported(ioprio: u16) -> bool {
     fn is_supported(ioprio: u16) -> io::Result<bool> {
+        const ACCEPT_USER_DATA: u64 = 1;
+        const CANCEL_USER_DATA: u64 = 2;
+
         let server = rustix::net::socket_with(
             AddressFamily::UNIX,
             SocketType::STREAM,
@@ -106,16 +109,14 @@ fn is_accept_ioprio_supported(ioprio: u16) -> bool {
         let addr = rustix::net::getsockname(&server)?;
 
         let mut ring = io_uring::IoUring::new(2)?;
-        let mut accept_addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-        let mut accept_addrlen =
-            std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
         let mut entry = io_uring::opcode::Accept::new(
             Fd(server.as_raw_fd()),
-            &mut accept_addr as *mut _ as _,
-            &mut accept_addrlen,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         )
         .flags(libc::SOCK_CLOEXEC)
-        .build();
+        .build()
+        .user_data(ACCEPT_USER_DATA);
         let sqe = &raw mut entry as *mut io_uring_sqe;
         unsafe {
             (*sqe).ioprio |= ioprio;
@@ -136,12 +137,52 @@ fn is_accept_ioprio_supported(ioprio: u16) -> bool {
             .next()
             .ok_or_else(|| io::Error::other("No completion event received"))?;
         let result = cqe.result();
-        if result < 0 {
-            Ok(false)
-        } else {
+        let more = io_uring::cqueue::more(cqe.flags());
+        if result >= 0 {
             unsafe { libc::close(result) };
-            Ok(true)
         }
+
+        if more {
+            // The multishot accept is still armed.
+            let cancel = io_uring::opcode::AsyncCancel::new(ACCEPT_USER_DATA)
+                .build()
+                .user_data(CANCEL_USER_DATA);
+            unsafe { ring.submission().push(&cancel) }.map_err(io::Error::other)?;
+            let mut cancel_done = false;
+            let mut accept_done = false;
+            while !cancel_done || !accept_done {
+                ring.submitter()
+                    .submit_and_wait(1)
+                    .map_err(io::Error::other)?;
+                while let Some(cqe) = ring.completion().next() {
+                    match cqe.user_data() {
+                        CANCEL_USER_DATA => {
+                            cancel_done = true;
+                            if cqe.result() == -libc::ENOENT {
+                                // The accept request was already gone.
+                                accept_done = true;
+                            } else if cqe.result() < 0 {
+                                return Err(io::Error::from_raw_os_error(-cqe.result()));
+                            }
+                        }
+                        ACCEPT_USER_DATA => {
+                            let result = cqe.result();
+                            if result >= 0 {
+                                unsafe { libc::close(result) };
+                            }
+                            // A successful accept keeps the multishot request
+                            // armed (`IORING_CQE_F_MORE`), so it may report
+                            // further accepted fds until the terminal CQE.
+                            if !io_uring::cqueue::more(cqe.flags()) {
+                                accept_done = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(result >= 0)
     }
 
     static PROBE: [(u16, LazyLock<bool>); 2] = [
