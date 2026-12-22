@@ -12,7 +12,7 @@ use crate::{
     PanicResult,
     task::{
         Header,
-        state::{Snapshot, Strong, Weak},
+        state::{Snapshot, Weak},
     },
 };
 
@@ -73,7 +73,7 @@ impl<'a> Local<'a> {
 
         // The task is completed, take the result
         if state.has_result() {
-            self.header().state.set_has_result::<Strong, false>();
+            self.header().state.detach();
 
             let mut res = MaybeUninit::<PanicResult<T>>::uninit();
             let target = NonNull::from_mut(&mut res).cast();

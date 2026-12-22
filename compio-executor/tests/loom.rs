@@ -96,6 +96,45 @@ fn test_concurrent_cancel_and_run() {
 }
 
 #[test]
+fn concurrent_detach_drops_result_before_last_waker() {
+    use std::{cell::Cell, rc::Rc};
+
+    use loom::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Output(Arc<AtomicUsize>);
+
+    impl Drop for Output {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    loom::model(|| {
+        let exe = Executor::new();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let count = drops.clone();
+        let waker = Rc::new(Cell::new(None));
+        let saved = waker.clone();
+        let handle = exe.spawn(poll_fn(move |cx| {
+            saved.set(Some(cx.waker().clone()));
+            Poll::Ready(Output(count.clone()))
+        }));
+
+        let detach = thread::spawn(move || handle.detach());
+        exe.tick();
+        detach.join().unwrap();
+
+        let last = waker.take().unwrap();
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        drop(last);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    });
+}
+
+#[test]
 fn test_cross_thread_wake() {
     loom::model(|| {
         let exe = Executor::new();

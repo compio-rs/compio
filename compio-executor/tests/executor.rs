@@ -231,6 +231,61 @@ fn test_join_handle_drop_cancels_task() {
 }
 
 #[test]
+fn unclaimed_result_drops_on_executor_thread() {
+    use std::{marker::PhantomData, rc::Rc, sync::mpsc, thread};
+
+    struct Output(mpsc::Sender<thread::ThreadId>, PhantomData<Rc<()>>);
+
+    impl Drop for Output {
+        fn drop(&mut self) {
+            self.0.send(thread::current().id()).unwrap();
+        }
+    }
+
+    enum Release {
+        Before,
+        After,
+        DuringPoll,
+    }
+
+    for release in [Release::Before, Release::After, Release::DuringPoll] {
+        let exe = Executor::new();
+        let (tx, rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let slot = Rc::new(Cell::new(None));
+        let own_handle = slot.clone();
+        let handle = exe.spawn(async move {
+            std::future::poll_fn(|cx| {
+                wake_tx.send(cx.waker().clone()).unwrap();
+                Poll::Ready(())
+            })
+            .await;
+            drop(own_handle.take());
+            Output(tx, PhantomData)
+        });
+
+        match release {
+            Release::Before => {
+                handle.detach();
+                exe.tick();
+            }
+            Release::After => {
+                exe.tick();
+                handle.detach();
+            }
+            Release::DuringPoll => {
+                slot.set(Some(handle));
+                exe.tick();
+            }
+        }
+
+        let waker = wake_rx.try_recv().unwrap();
+        thread::spawn(move || drop(waker)).join().unwrap();
+        assert_eq!(rx.try_recv().unwrap(), thread::current().id());
+    }
+}
+
+#[test]
 fn test_detach_allows_task_to_continue() {
     setup_log();
 

@@ -21,8 +21,8 @@ const HAS_WAKER: usize = 1 << 3;
 /// The task is completed, and `FutureState` has switched to `result`.
 const COMPLETED: usize = 1 << 4;
 
-/// The result is present.
-const HAS_RESULT: usize = 1 << 5;
+/// The join handle still owns the right to take the result.
+const JOINABLE: usize = 1 << 5;
 
 /// The task is not cancelled. It might be cancelled because either the
 /// `JoinHandle` is dropped without detaching or the Exector is dropped.
@@ -54,7 +54,7 @@ impl Debug for Snapshot {
             .field("setting_waker", &self.is_setting_waker())
             .field("has_waker", &self.has_waker())
             .field("completed", &self.is_completed())
-            .field("has_result", &self.has_result())
+            .field("joinable", &self.is_joinable())
             .field("cancelled", &self.is_cancelled())
             .finish()
     }
@@ -84,19 +84,15 @@ impl Consistency for Weak {
 impl State {
     /// Create a state with two given count.
     pub(crate) fn new<const N: usize>() -> Self {
-        const INIT: usize = NOT_SETTING_WAKER | NOT_CANCELLED;
+        const INIT: usize = NOT_SETTING_WAKER | NOT_CANCELLED | JOINABLE;
 
         Self(crate::AtomicUsize::new((N * RC_UNIT) | INIT))
     }
 
-    pub(crate) fn set_has_result<C: Consistency, const SET: bool>(&self) {
-        trace!(SET, "set_has_result");
-
-        if SET {
-            self.0.fetch_or(HAS_RESULT, C::RELEASE);
-        } else {
-            self.0.fetch_and(!HAS_RESULT, C::RELEASE);
-        }
+    /// Pairs with `finish_running`: whichever transition happens second
+    /// owns the result, independently of outstanding waker references.
+    pub(crate) fn detach(&self) -> Snapshot {
+        Snapshot(self.0.fetch_and(!JOINABLE, Strong::ACQ_REL))
     }
 
     pub(crate) fn set_has_waker<C: Consistency, const SET: bool>(&self) {
@@ -136,7 +132,7 @@ impl State {
     pub(crate) fn finish_running(&self) -> Snapshot {
         trace!("finish_running");
 
-        Snapshot(self.0.fetch_or(COMPLETED | HAS_RESULT, Strong::ACQ_REL))
+        Snapshot(self.0.fetch_or(COMPLETED, Strong::ACQ_REL))
     }
 
     pub(crate) fn start_setting_waker(&self) -> Snapshot {
@@ -214,8 +210,12 @@ impl Snapshot {
         self.0 & HAS_WAKER != 0
     }
 
+    pub(crate) fn is_joinable(&self) -> bool {
+        self.0 & JOINABLE != 0
+    }
+
     pub(crate) fn has_result(&self) -> bool {
-        self.0 & HAS_RESULT != 0
+        self.is_completed() && self.is_joinable()
     }
 
     pub(crate) fn count(&self) -> usize {
