@@ -3,12 +3,11 @@ use std::{
     num::NonZeroU16,
     ptr::{NonNull, null_mut},
     slice,
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicU16, Ordering},
 };
 
 use io_uring::types::BufRingEntry;
 use rustix::mm::{MapFlags, ProtFlags, mmap_anonymous, munmap};
-use synchrony::unsync::atomic::AtomicU16;
 
 use crate::{
     assert_not_impl,
@@ -130,9 +129,10 @@ impl BufControl {
     }
 
     fn tail(&self) -> &AtomicU16 {
-        // SAFETY: Entries are initialized and aligned, and ptr is page-aligned
-        // guaranteed by anonymous mmap
-        unsafe { &*BufRingEntry::tail(self.ptr.as_ptr()).cast() }
+        // SAFETY: `ptr` is the page-aligned base of the ring, mapped until
+        // `release`, so the tail field is valid and 2-byte aligned. It is only
+        // accessed through this atomic: entry setters never touch `resv`.
+        unsafe { AtomicU16::from_ptr(BufRingEntry::tail(self.ptr.as_ptr()).cast_mut()) }
     }
 
     /// Add a buffer to the ring.
