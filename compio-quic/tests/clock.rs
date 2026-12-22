@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use compio_quic::{ConnectionError, Endpoint, TransportConfig};
+use compio_quic::{ConnectionError, Endpoint, TransportConfig, VarInt};
 use compio_runtime::{
     Runtime,
     time::{Clock, sleep, timeout},
@@ -93,6 +93,68 @@ fn idle_timeout_follows_runtime_clock() {
             errs.iter()
                 .all(|e| matches!(e, ConnectionError::TimedOut | ConnectionError::Reset)),
             "{errs:?}"
+        );
+
+        drop((client_conn, server_conn));
+        let (client_res, server_res) = join!(client.shutdown(), server.shutdown());
+        client_res.unwrap();
+        server_res.unwrap();
+    });
+}
+
+#[test]
+fn close_survives_stall_past_closing_period() {
+    let _guard = subscribe();
+
+    let clock = Arc::new(ShiftedClock::default());
+    // Run due timers before the connection driver is polled again.
+    let runtime = Runtime::builder()
+        .clock(clock.clone())
+        .max_polls_per_tick(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async move {
+        // A timer due during the stall besides the closing one.
+        let mut transport = TransportConfig::default();
+        transport.keep_alive_interval(Some(Duration::from_secs(1)));
+        let (server_config, client_config) = config_pair(Some(transport));
+
+        let server = Endpoint::server("127.0.0.1:0", server_config)
+            .await
+            .unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = Endpoint::client("127.0.0.1:0").await.unwrap();
+
+        let (client_conn, server_conn) = join!(
+            async {
+                client
+                    .connect(server_addr, "localhost", Some(client_config))
+                    .unwrap()
+                    .await
+                    .unwrap()
+            },
+            async { server.wait_incoming().await.unwrap().await.unwrap() },
+        );
+        sleep(Duration::from_millis(200)).await;
+
+        // Spawned, as `block_on` polls woken tasks before timers.
+        compio_runtime::spawn({
+            let (conn, clock) = (server_conn.clone(), clock.clone());
+            async move {
+                conn.close(VarInt::from_u32(7), b"bye");
+                clock.advance(Duration::from_secs(5));
+            }
+        })
+        .await
+        .unwrap();
+
+        // Not `closed`: the client's own close is answered with a stateless reset.
+        let res = timeout(Duration::from_secs(2), client_conn.accept_uni())
+            .await
+            .expect("CONNECTION_CLOSE should reach the peer");
+        assert!(
+            matches!(&res, Err(ConnectionError::ApplicationClosed(close)) if close.error_code == VarInt::from_u32(7)),
+            "{res:?}"
         );
 
         drop((client_conn, server_conn));
