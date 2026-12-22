@@ -7,7 +7,7 @@
 use crate::sys::prelude::*;
 
 mod_use![
-    asyncify, general, ext, flag, socket, fs, managed, multishot, zerocopy
+    asyncify, general, ext, flag, socket, fs, managed, fixed, multishot, zerocopy
 ];
 
 cfg_select! {

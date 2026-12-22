@@ -248,7 +248,7 @@ impl Driver {
         self.inner.submitter().unregister_personality(personality)
     }
 
-    pub(in crate::sys) fn inner(&mut self) -> &mut IoUring<SEntry, CEntry> {
+    pub(crate) fn inner(&mut self) -> &mut IoUring<SEntry, CEntry> {
         &mut self.inner
     }
 

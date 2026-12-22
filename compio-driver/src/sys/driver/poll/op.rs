@@ -49,6 +49,17 @@ pub unsafe trait OpCode {
     /// operation
     type Control: Default;
 
+    cfg_select! {
+        not(fusion) => {
+            /// The fixed buffer whose pool must belong to the submitting
+            /// proactor.
+            fn fixed_buffer(&self) -> Option<&crate::FixedRef> {
+                None
+            }
+        }
+        _ => {}
+    }
+
     /// Initialize the control
     ///
     /// # Safety

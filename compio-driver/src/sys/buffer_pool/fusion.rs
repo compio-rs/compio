@@ -1,7 +1,7 @@
 use std::io;
 
 use super::{fallback, iour};
-use crate::buffer_pool::{BufPtr, Slot};
+use crate::{buffer_alloc::BufPtr, buffer_pool::Slot};
 
 #[repr(transparent)]
 #[derive(Debug)]

@@ -46,14 +46,18 @@ pub use sys::{op, *};
 mod cancel;
 pub use cancel::*;
 
+mod buffer_alloc;
+pub use buffer_alloc::{BoxAllocator, BufferAllocator};
+
 mod buffer_pool;
-pub use buffer_pool::{BoxAllocator, BufferAllocator, BufferPool, BufferRef};
+pub use buffer_pool::{BufferPool, BufferRef};
+
+mod fixed_pool;
+pub use fixed_pool::{FixedBuf, FixedPool, FixedPoolBuilder, FixedRef};
 
 use crate::{
-    buffer_pool::{BufferAlloc, BufferPoolRoot},
-    key::ErasedKey,
-    panic::resume_unwind_io,
-    sys::op::OpCodeFlag,
+    buffer_alloc::BufferAlloc, buffer_pool::BufferPoolState, fixed_pool::FixedPoolState,
+    key::ErasedKey, panic::resume_unwind_io, sys::op::OpCodeFlag,
 };
 
 /// The return type of [`Proactor::push`].
@@ -101,40 +105,7 @@ impl<K, R> PushEntry<K, R> {
 pub struct Proactor {
     driver: Driver,
     buffer_pool: BufferPoolState,
-}
-
-enum BufferPoolState {
-    Uninit {
-        allocator: BufferAlloc,
-        num_of_bufs: u16,
-        buffer_len: usize,
-        flags: u16,
-    },
-    Init(BufferPoolRoot),
-}
-
-impl BufferPoolState {
-    fn get(&mut self, driver: &mut Driver) -> io::Result<BufferPool> {
-        loop {
-            match self {
-                BufferPoolState::Uninit {
-                    allocator,
-                    num_of_bufs,
-                    buffer_len,
-                    flags,
-                } => {
-                    *self = BufferPoolState::Init(BufferPoolRoot::new(
-                        driver,
-                        *allocator,
-                        *num_of_bufs,
-                        *buffer_len,
-                        *flags,
-                    )?);
-                }
-                BufferPoolState::Init(root) => return Ok(root.get_pool()),
-            }
-        }
-    }
+    fixed_pool: FixedPoolState,
 }
 
 impl Drop for Proactor {
@@ -169,6 +140,10 @@ impl Proactor {
                 num_of_bufs: builder.buffer_pool_size,
                 buffer_len: builder.buffer_pool_buffer_len,
                 flags: builder.buffer_pool_flag,
+            },
+            fixed_pool: match &builder.fixed_pool {
+                Some(pool) => FixedPoolState::Uninit(pool.clone()),
+                None => FixedPoolState::Empty,
             },
         })
     }
@@ -282,6 +257,12 @@ impl Proactor {
                 io::ErrorKind::InvalidInput,
                 "`Extra` was created for another driver type",
             );
+            return PushEntry::Ready(BufResult(Err(err), op));
+        }
+        if let Some(buf) = op.fixed_buffer()
+            && !self.fixed_pool.owns(buf)
+        {
+            let err = io::Error::new(io::ErrorKind::InvalidInput, "foreign fixed buffer pool");
             return PushEntry::Ready(BufResult(Err(err), op));
         }
         let key = Key::new(op, extra, driver_type);
@@ -499,6 +480,29 @@ impl Proactor {
     pub fn buffer_pool(&mut self) -> io::Result<BufferPool> {
         self.buffer_pool.get(&mut self.driver)
     }
+
+    /// Transfer a fixed pool to this proactor until shutdown. Returns
+    /// [`io::ErrorKind::ResourceBusy`] if a pool was configured on the builder
+    /// or already registered.
+    ///
+    /// io-uring registers the slots with the kernel. Other drivers use ordinary
+    /// I/O. On failure the supplied pool is dropped.
+    pub fn register_pool(&mut self, pool: FixedPool) -> io::Result<()> {
+        if !matches!(self.fixed_pool, FixedPoolState::Empty) {
+            return Err(io::ErrorKind::ResourceBusy.into());
+        }
+        self.fixed_pool.init(&mut self.driver, pool)
+    }
+
+    /// Take an empty fixed buffer. The first call initializes a configured
+    /// pool, retrying on subsequent calls if initialization fails.
+    ///
+    /// Returns [`io::ErrorKind::NotFound`] if no pool was configured or
+    /// registered, or [`io::ErrorKind::ResourceBusy`] if all slots are in use.
+    /// Dropping the buffer returns it to the pool.
+    pub fn fixed_buf(&mut self) -> io::Result<FixedRef> {
+        self.fixed_pool.pop(&mut self.driver)
+    }
 }
 
 impl AsRawFd for Proactor {
@@ -599,6 +603,7 @@ pub struct ProactorBuilder {
     buffer_pool_flag: u16,
     buffer_pool_buffer_len: usize,
     buffer_pool_allocator: BufferAlloc,
+    fixed_pool: Option<FixedPoolBuilder>,
 }
 
 // SAFETY: `RawFd` is thread safe.
@@ -639,6 +644,7 @@ impl ProactorBuilder {
             buffer_pool_flag: 0,
             buffer_pool_buffer_len: 8192,
             buffer_pool_allocator: BufferAlloc::new::<BoxAllocator>(),
+            fixed_pool: None,
         }
     }
 
@@ -949,6 +955,14 @@ impl ProactorBuilder {
     /// [a bug related to FSRM]: https://bugs.launchpad.net/ubuntu/+source/glibc/+bug/2030515
     pub fn buffer_pool_allocator<A: BufferAllocator>(&mut self) -> &mut Self {
         self.buffer_pool_allocator = BufferAlloc::new::<A>();
+        self
+    }
+
+    /// Configure a separate fixed pool for each proactor. Allocation and
+    /// registration wait until the first call to [`Proactor::fixed_buf`].
+    /// By default no pool is configured.
+    pub fn fixed_pool(&mut self, builder: &FixedPoolBuilder) -> &mut Self {
+        self.fixed_pool = Some(builder.clone());
         self
     }
 
