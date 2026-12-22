@@ -463,6 +463,14 @@ impl Driver {
         let user_data = key.as_raw();
         let iopoll = self.inner.params().is_setup_iopoll();
         let mut op = key.borrow();
+        // Check before queueing: `as_iour_mut` below runs after the kernel can
+        // see `user_data`, where a panic would free the key under it.
+        if !op.extra().is_iour() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "`Extra` was created for another driver type",
+            )));
+        }
         let (extra, carrier) = op.extra_and_carrier_mut();
         let pushed = carrier.push_into(extra, user_data as _, iopoll, &mut self.inner.submission());
         let flushed = match pushed {
