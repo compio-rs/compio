@@ -30,7 +30,7 @@ use rustc_hash::FxHashMap as HashMap;
 use thiserror::Error;
 
 use crate::{
-    RecvStream, SendStream, Socket,
+    RecvStream, SendStream, Socket, SocketHandle,
     sync::{
         atomic::AtomicUsize,
         event::Event,
@@ -43,6 +43,8 @@ use crate::{
 pub(crate) enum ConnectionEvent {
     Close(VarInt, Bytes),
     Proto(quinn_proto::ConnectionEvent),
+    /// Switch to the endpoint's new socket and probe the new local path.
+    Rebind,
 }
 
 #[derive(Debug)]
@@ -272,10 +274,13 @@ impl ConnectionInner {
         }
     }
 
-    async fn run(&self, socket: Socket) {
+    async fn run(&self, socket: SocketHandle) {
         let mut timer = Timer::new();
         let mut event_stream = self.events_rx.stream();
         let mut transmitter = Transmitter::new();
+        // In-flight sends share this snapshot, so a GSO failure they detect
+        // sticks until the next rebind.
+        let mut current = Shared::new(socket.current());
 
         future::poll_fn(|cx| {
             let mut state = self.state();
@@ -296,10 +301,14 @@ impl ConnectionInner {
                 match event {
                     ConnectionEvent::Close(error_code, reason) => state.close(error_code, reason),
                     ConnectionEvent::Proto(event) => state.conn.handle_event(event),
+                    ConnectionEvent::Rebind => {
+                        current = Shared::new(socket.current());
+                        state.conn.local_address_changed();
+                    }
                 }
             }
 
-            let mut keep_going = transmitter.drive(&socket, &mut state.conn, cx);
+            let mut keep_going = transmitter.drive(&current, &mut state.conn, cx);
             keep_going |= timer.drive(&mut state.conn, cx);
 
             // Hold `Drained` back until in-flight sends finish.
@@ -443,7 +452,7 @@ impl Connecting {
     pub(crate) fn new(
         handle: ConnectionHandle,
         conn: quinn_proto::Connection,
-        socket: Socket,
+        socket: SocketHandle,
         events_tx: Sender<(ConnectionHandle, EndpointEvent)>,
         events_rx: Receiver<ConnectionEvent>,
     ) -> Self {
@@ -1005,18 +1014,18 @@ impl Timer {
     }
 }
 
-struct InFlight<'a> {
+struct InFlight {
     segments: usize,
-    fut: LocalBoxFuture<'a, Vec<u8>>,
+    fut: LocalBoxFuture<'static, Vec<u8>>,
 }
 
-struct Transmitter<'a> {
+struct Transmitter {
     spare: Option<Vec<u8>>,
-    in_flight: VecDeque<InFlight<'a>>,
+    in_flight: VecDeque<InFlight>,
     in_flight_segments: usize,
 }
 
-impl<'a> Transmitter<'a> {
+impl Transmitter {
     fn new() -> Self {
         Self {
             spare: None,
@@ -1031,7 +1040,7 @@ impl<'a> Transmitter<'a> {
 
     fn drive(
         &mut self,
-        socket: &'a Socket,
+        socket: &Shared<Socket>,
         conn: &mut quinn_proto::Connection,
         cx: &mut Context<'_>,
     ) -> bool {
@@ -1084,6 +1093,7 @@ impl<'a> Transmitter<'a> {
             };
             sent_segments += segments;
 
+            let socket = socket.clone();
             let mut fut = Box::pin(async move { socket.send(buf, &transmit).await });
             match fut.as_mut().poll(cx) {
                 Poll::Ready(buf) => reuse(&mut self.spare, buf),
