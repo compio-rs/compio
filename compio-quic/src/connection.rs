@@ -1094,6 +1094,9 @@ pub(crate) mod h3_impl {
                 ApplicationClosed(e) => Self::ApplicationClose {
                     error_code: e.error_code.into_inner(),
                 },
+                ConnectionClosed(e) => Self::ConnectionClosed {
+                    error_code: e.error_code.into(),
+                },
                 TimedOut => Self::Timeout,
 
                 e => Self::Undefined(Arc::new(e)),
@@ -1242,6 +1245,12 @@ pub(crate) mod h3_impl {
             buf: &mut D,
         ) -> Poll<Result<usize, StreamErrorIncoming>> {
             self.send.poll_send(cx, buf)
+        }
+    }
+
+    impl<B> quic::Is0rtt for BidiStream<B> {
+        fn is_0rtt(&self) -> bool {
+            self.recv.is_0rtt()
         }
     }
 

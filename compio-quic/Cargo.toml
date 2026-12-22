@@ -31,8 +31,8 @@ rustls = { workspace = true }
 rustls-platform-verifier = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
 webpki-roots = { workspace = true, optional = true }
-h3 = { version = "0.0.8", optional = true }
-h3-datagram = { version = "0.0.2", optional = true }
+h3 = { version = "0.0.9", optional = true }
+h3-datagram = { version = "0.0.3", optional = true }
 
 # Utils
 flume = { workspace = true, default-features = false, features = ["async"] }

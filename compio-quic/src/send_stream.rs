@@ -264,11 +264,6 @@ pub enum WriteError {
     /// [`Connecting::into_0rtt()`]: crate::Connecting::into_0rtt()
     #[error("0-RTT rejected")]
     ZeroRttRejected,
-    /// Error when the stream is not ready, because it is still sending
-    /// data from a previous call
-    #[cfg(feature = "h3")]
-    #[error("stream not ready")]
-    NotReady,
 }
 
 impl TryFrom<quinn_proto::WriteError> for WriteError {
@@ -299,8 +294,6 @@ impl From<WriteError> for io::Error {
         let kind = match x {
             Stopped(_) | ZeroRttRejected => io::ErrorKind::ConnectionReset,
             ConnectionLost(_) | ClosedStream => io::ErrorKind::NotConnected,
-            #[cfg(feature = "h3")]
-            NotReady => io::ErrorKind::Other,
         };
         Self::new(kind, x)
     }
@@ -448,7 +441,7 @@ pub use compat::CompatSendStream;
 #[cfg(feature = "h3")]
 pub(crate) mod h3_impl {
     use compio_buf::bytes::Buf;
-    use h3::quic::{self, StreamErrorIncoming, WriteBuf};
+    use h3::quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, WriteBuf};
 
     use super::*;
 
@@ -513,13 +506,18 @@ pub(crate) mod h3_impl {
 
         fn send_data<T: Into<WriteBuf<B>>>(&mut self, data: T) -> Result<(), StreamErrorIncoming> {
             if self.buf.is_some() {
-                return Err(WriteError::NotReady.into());
+                return Err(StreamErrorIncoming::ConnectionErrorIncoming {
+                    connection_error: ConnectionErrorIncoming::InternalError(
+                        "send_data called while send stream is not ready".into(),
+                    ),
+                });
             }
             self.buf = Some(data.into());
             Ok(())
         }
 
-        fn poll_finish(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+        fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+            ready!(self.poll_ready(cx))?;
             Poll::Ready(
                 self.inner
                     .finish()
