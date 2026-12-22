@@ -93,6 +93,21 @@ pub fn is_op_supported(desc: impl Into<OpDesc>) -> bool {
     }
 }
 
+/// Submit queued entries and wait for one completion.
+fn wait_for_completion(ring: &mut io_uring::IoUring) -> io::Result<()> {
+    loop {
+        match ring.submitter().submit_and_wait(1) {
+            Ok(_) => {
+                if !ring.completion().is_empty() {
+                    return Ok(());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn is_accept_ioprio_supported(ioprio: u16) -> bool {
     fn is_supported(ioprio: u16) -> io::Result<bool> {
         const ACCEPT_USER_DATA: u64 = 1;
@@ -130,7 +145,7 @@ fn is_accept_ioprio_supported(ioprio: u16) -> bool {
             None,
         )?;
         rustix::net::connect(&client, &addr)?;
-        ring.submit_and_wait(1).map_err(io::Error::other)?;
+        wait_for_completion(&mut ring)?;
 
         let cqe = ring
             .completion()
@@ -151,9 +166,7 @@ fn is_accept_ioprio_supported(ioprio: u16) -> bool {
             let mut cancel_done = false;
             let mut accept_done = false;
             while !cancel_done || !accept_done {
-                ring.submitter()
-                    .submit_and_wait(1)
-                    .map_err(io::Error::other)?;
+                wait_for_completion(&mut ring)?;
                 while let Some(cqe) = ring.completion().next() {
                     match cqe.user_data() {
                         CANCEL_USER_DATA => {
@@ -230,7 +243,7 @@ fn is_recv_ioprio_supported(ioprio: u16, len: u32) -> bool {
         }
 
         rustix::net::send(&client, &[1u8], SendFlags::empty())?;
-        ring.submit_and_wait(1).map_err(io::Error::other)?;
+        wait_for_completion(&mut ring)?;
 
         let cqe = ring
             .completion()
@@ -293,7 +306,7 @@ fn is_recvmsg_ioprio_supported(ioprio: u16) -> bool {
         }
 
         rustix::net::send(&client, &[1u8], SendFlags::empty())?;
-        ring.submit_and_wait(1).map_err(io::Error::other)?;
+        wait_for_completion(&mut ring)?;
 
         let cqe = ring
             .completion()
