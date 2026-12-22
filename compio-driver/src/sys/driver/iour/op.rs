@@ -36,6 +36,11 @@ pub unsafe trait OpCode {
     /// unmoved and valid.
     unsafe fn init(&mut self, _: &mut Self::Control) {}
 
+    /// The fixed buffer whose pool must belong to the submitting proactor.
+    fn fixed_buffer(&self) -> Option<&crate::FixedRef> {
+        None
+    }
+
     /// Create submission entry.
     fn create_entry(&mut self, _: &mut Self::Control) -> OpEntry;
 
@@ -107,7 +112,8 @@ fn push_se(
         if let Some(personality) = extra.get_personality() {
             entry = entry.personality(personality);
         }
-        // Set the union of two flags - it will not remove previous flags set by the Op
+        // Set the union of two flags - it will not remove previous flags set by
+        // the Op
         entry = entry.flags(extra.get_sqe_flags());
     }
     let entry = entry.user_data(user_data);

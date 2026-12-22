@@ -4,66 +4,51 @@ use std::{
     io,
     mem::{self, MaybeUninit},
     ops::{Deref, DerefMut},
-    ptr::{self, NonNull},
     rc::{Rc, Weak},
     slice,
 };
 
 use compio_buf::{IoBuf, IoBufMut, SetLen};
 
-use crate::sys::BufControl;
+use crate::{
+    buffer_alloc::{BufPtr, BufferAlloc},
+    sys::BufControl,
+};
 
-/// Trait used to allocate buffers for compio-driver's buffer pool.
-///
-/// Default implementation is [`BoxAllocator`], which uses [`Box`] to allocate
-/// and deallocate each buffer.
-pub trait BufferAllocator {
-    /// Allocate a chunk of memory with `len`.
-    fn allocate(len: u32) -> NonNull<MaybeUninit<u8>>;
-
-    /// Deallocate a chunk of memory.
-    ///
-    /// # Safety
-    ///
-    /// The pointer passed in must be previously allocated by this allocator.
-    unsafe fn deallocate(ptr: NonNull<MaybeUninit<u8>>, len: u32);
+pub(super) enum BufferPoolState {
+    Uninit {
+        allocator: BufferAlloc,
+        num_of_bufs: u16,
+        buffer_len: usize,
+        flags: u16,
+    },
+    Init(BufferPoolRoot),
 }
 
-/// Default implementation of [`BufferAllocator`].
-pub struct BoxAllocator;
-
-// Default implementation of [`BufferAllocator`]
-impl BufferAllocator for BoxAllocator {
-    fn allocate(len: u32) -> NonNull<MaybeUninit<u8>> {
-        let ptr = Box::into_raw(Box::<[u8]>::new_uninit_slice(len as usize)).cast();
-        // SAFETY: Creating `NonNull` from `Box`
-        unsafe { NonNull::new_unchecked(ptr) }
-    }
-
-    unsafe fn deallocate(ptr: NonNull<MaybeUninit<u8>>, len: u32) {
-        let ptr = ptr::slice_from_raw_parts_mut(ptr.as_ptr(), len as usize);
-        // SAFETY: Caller guarantees the pointer was allocated by us with `len`
-        _ = unsafe { Box::from_raw(ptr) };
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct BufferAlloc {
-    allocate: fn(len: u32) -> NonNull<MaybeUninit<u8>>,
-    deallocate: unsafe fn(ptr: NonNull<MaybeUninit<u8>>, len: u32),
-}
-
-impl BufferAlloc {
-    pub fn new<A: BufferAllocator>() -> Self {
-        Self {
-            allocate: A::allocate,
-            deallocate: A::deallocate,
+impl BufferPoolState {
+    pub(super) fn get(&mut self, driver: &mut crate::Driver) -> io::Result<BufferPool> {
+        loop {
+            match self {
+                Self::Uninit {
+                    allocator,
+                    num_of_bufs,
+                    buffer_len,
+                    flags,
+                } => {
+                    *self = Self::Init(BufferPoolRoot::new(
+                        driver,
+                        *allocator,
+                        *num_of_bufs,
+                        *buffer_len,
+                        *flags,
+                    )?);
+                }
+                Self::Init(root) => return Ok(root.get_pool()),
+            }
         }
     }
 }
 
-/// A buffer pointer without length part.
-pub(crate) type BufPtr = NonNull<MaybeUninit<u8>>;
 /// A buffer slot. It's always 1-pointer sized thanks to niche optimization.
 pub(crate) type Slot = Option<BufPtr>;
 
@@ -140,7 +125,7 @@ impl BufferPoolRoot {
             )
         })?;
         let bufs = (0..num_of_bufs.next_power_of_two())
-            .map(|_| Some((alloc.allocate)(size)))
+            .map(|_| Some(alloc.allocate(size)))
             .collect::<Vec<_>>();
         let ctrl = match unsafe { BufControl::new(driver, &bufs, size, flags) } {
             Ok(ctrl) => ctrl,
@@ -148,7 +133,7 @@ impl BufferPoolRoot {
                 for buf in bufs.into_iter().flatten() {
                     // SAFETY: The control block was not created, so nothing
                     // else refers to the buffers.
-                    unsafe { (alloc.deallocate)(buf, size) };
+                    unsafe { alloc.deallocate(buf, size) };
                 }
                 return Err(e);
             }
@@ -189,7 +174,7 @@ impl BufferPoolRoot {
                 inner.ctrl.release(driver)?;
                 for buf in mem::take(&mut inner.bufs).into_iter().flatten() {
                     // Control is successfully released, now deallocate buffers
-                    (inner.alloc.deallocate)(buf, inner.size)
+                    inner.alloc.deallocate(buf, inner.size)
                 }
                 io::Result::Ok(())
             })
@@ -366,7 +351,7 @@ impl Shared {
                     *slot = Some(ptr);
                     inner.ctrl.reset(buffer_id, ptr, inner.size);
                 } else {
-                    (inner.alloc.deallocate)(ptr, inner.size);
+                    inner.alloc.deallocate(ptr, inner.size);
                 }
             })
         }
@@ -444,7 +429,7 @@ impl Drop for BufferRef {
             // If the buffer pool is alive, set the pointer back
             shared.reset(self.buffer_id, self.ptr);
         } else {
-            unsafe { (self.alloc.deallocate)(self.ptr, self.full_cap) }
+            unsafe { self.alloc.deallocate(self.ptr, self.full_cap) }
         }
     }
 }

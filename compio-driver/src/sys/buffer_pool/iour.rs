@@ -9,10 +9,7 @@ use std::{
 use io_uring::types::BufRingEntry;
 use rustix::mm::{MapFlags, ProtFlags, mmap_anonymous, munmap};
 
-use crate::{
-    assert_not_impl,
-    buffer_pool::{BufPtr, Slot},
-};
+use crate::{assert_not_impl, buffer_alloc::BufPtr, buffer_pool::Slot};
 
 #[derive(Debug)]
 pub(in crate::sys) struct BufControl {

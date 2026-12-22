@@ -10,6 +10,11 @@ pub unsafe trait OpCode {
     /// operation
     type Control: Default;
 
+    /// The fixed buffer whose pool must belong to the submitting proactor.
+    fn fixed_buffer(&self) -> Option<&crate::FixedRef> {
+        None
+    }
+
     /// Initialize the control
     ///
     /// # Safety
@@ -50,8 +55,8 @@ pub unsafe trait OpCode {
     /// Usually it calls `CancelIoEx`.
     // # Safety for implementors
     //
-    // `optr` must not be dereferenced. It's only used as a marker to identify the
-    // operation.
+    // `optr` must not be dereferenced. It's only used as a marker to identify
+    // the operation.
     fn cancel(&mut self, control: &mut Self::Control, optr: *mut OVERLAPPED) -> io::Result<()> {
         _ = control;
         _ = optr;

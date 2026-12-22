@@ -19,6 +19,10 @@ use crate::{
 pub trait OpCode {
     type Control: Default;
 
+    fn fixed_buffer(&self) -> Option<&crate::FixedRef> {
+        None
+    }
+
     unsafe fn init(&mut self, _: &mut Self::Control) {}
 
     unsafe fn set_result(

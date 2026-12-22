@@ -1,7 +1,6 @@
 use std::{collections::VecDeque, io};
 
 use super::*;
-use crate::buffer_pool::BufPtr;
 
 #[derive(Debug)]
 pub(in crate::sys) struct BufControl {

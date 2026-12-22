@@ -1,6 +1,6 @@
 use std::{fmt::Debug, io};
 
-use crate::buffer_pool::*;
+use crate::{buffer_alloc::BufPtr, buffer_pool::Slot};
 
 cfg_select! {
     fusion => {
