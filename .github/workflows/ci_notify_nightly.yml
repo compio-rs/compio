@@ -1,6 +1,7 @@
-name: Notify Nightly CI Failure
+name: Notify Telegram
 
 on:
+  workflow_dispatch:
   workflow_run:
     workflows: [Nightly CI]
     types: [completed]
@@ -10,7 +11,9 @@ permissions:
 
 jobs:
   notify:
-    if: ${{ github.event.workflow_run.event == 'schedule' && github.event.workflow_run.conclusion == 'failure' }}
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'schedule' && github.event.workflow_run.conclusion == 'failure')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -18,9 +21,20 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
           sparse-checkout: .github/actions/notify-telegram
+      - name: Compose Telegram message
+        id: notification
+        env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            message="Hello Compio"
+          else
+            message="Nightly CI failed at ${HEAD_SHA:0:12}: $RUN_URL"
+          fi
+          echo "message=$message" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/notify-telegram
         with:
-          head-sha: ${{ github.event.workflow_run.head_sha }}
-          run-url: ${{ github.event.workflow_run.html_url }}
+          message: ${{ steps.notification.outputs.message }}
           bot-token: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           chat-id: ${{ secrets.TELEGRAM_CHAT_ID }}
