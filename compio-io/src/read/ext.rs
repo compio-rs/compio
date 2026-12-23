@@ -171,12 +171,22 @@ pub trait AsyncReadExt: AsyncRead {
     }
 
     /// Read all bytes as [`String`] until underlying reader reaches `EOF`.
+    ///
+    /// Reading starts at index `0` of `buf`, overwriting existing contents from
+    /// the beginning rather than appending. Pass an empty buffer or clear it
+    /// first to avoid retaining trailing bytes from previous contents.
     async fn read_to_string(&mut self, buf: String) -> BufResult<usize, String> {
         let BufResult(res, buf) = self.read_to_end(buf.into_bytes()).await;
         after_read_to_string(res, buf)
     }
 
     /// Read all bytes until underlying reader reaches `EOF`.
+    ///
+    /// Reading starts at index `0` of `buf`, overwriting existing contents from
+    /// the beginning rather than appending. Pass an empty buffer or clear it
+    /// first to avoid retaining trailing bytes from previous contents.
+    ///
+    /// If successful, this function will return the total number of bytes read.
     async fn read_to_end<#[cfg(feature = "allocator_api")] A: Allocator + 'static>(
         &mut self,
         mut buf: t_alloc!(Vec, u8, A),
@@ -305,7 +315,11 @@ pub trait AsyncReadAtExt: AsyncReadAt {
     }
 
     /// Read all bytes as [`String`] until EOF in this source, placing them into
-    /// `buffer`.
+    /// `buf`.
+    ///
+    /// Reading starts at index `0` of `buf`, overwriting existing contents from
+    /// the beginning rather than appending. Pass an empty buffer or clear it
+    /// first to avoid retaining trailing bytes from previous contents.
     async fn read_to_string_at(&self, buf: String, pos: u64) -> BufResult<usize, String> {
         let BufResult(res, buf) = self.read_to_end_at(buf.into_bytes(), pos).await;
         after_read_to_string(res, buf)
@@ -313,9 +327,11 @@ pub trait AsyncReadAtExt: AsyncReadAt {
 
     /// Read all bytes until EOF in this source, placing them into `buffer`.
     ///
-    /// All bytes read from this source will be appended to the specified buffer
-    /// `buffer`. This function will continuously call [`read_at()`] to append
-    /// more data to `buffer` until [`read_at()`] returns [`Ok(0)`].
+    /// Reading starts at index `0` of `buffer`, overwriting existing contents
+    /// from the beginning rather than appending. This function will
+    /// continuously call [`read_at()`] to read more data into `buffer` until
+    /// [`read_at()`] returns [`Ok(0)`]. Pass an empty buffer or clear it first
+    /// to avoid retaining trailing bytes from previous contents.
     ///
     /// If successful, this function will return the total number of bytes read.
     ///
