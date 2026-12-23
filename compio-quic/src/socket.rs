@@ -16,7 +16,7 @@ use std::{
 };
 
 use compio_buf::{BufResult, IntoInner, IoBuf, IoBufExt, IoBufMut, buf_try};
-use compio_io::ancillary::{AncillaryBuf, AncillaryIter, CodecError};
+use compio_io::ancillary::{AncillaryBuf, AncillaryIter, CodecError, ReturnFlags};
 use compio_net::{UdpSocket, gro_segment_size, push_gso_segment_size};
 use quinn_proto::{EcnCodepoint, Transmit};
 #[cfg(windows)]
@@ -244,11 +244,15 @@ impl Socket {
         }
     }
 
-    pub async fn recv<T: IoBufMut>(&self, buffer: T) -> BufResult<RecvMeta, T> {
+    pub async fn recv<T: IoBufMut>(&self, buffer: T) -> BufResult<Option<RecvMeta>, T> {
         let control = AncillaryBuf::<CMSG_LEN>::new();
 
         let BufResult(res, (buffer, control)) = self.inner.recv_msg(buffer, control).await;
-        let ((len, _, remote, _flags), buffer) = buf_try!(res, buffer);
+        let ((len, _, remote, flags), buffer) = buf_try!(res, buffer);
+        // Truncated by a too small `buffer`; drop it.
+        if flags.contains(ReturnFlags::TRUNC) {
+            return BufResult(Ok(None), buffer);
+        }
 
         let mut ecn_bits = 0u8;
         let mut local_ip = None;
@@ -335,7 +339,7 @@ impl Socket {
             ecn: EcnCodepoint::from_bits(ecn_bits),
             local_ip,
         };
-        BufResult(Ok(meta), buffer)
+        BufResult(Ok(Some(meta)), buffer)
     }
 
     fn construct_control_message(
@@ -517,6 +521,7 @@ mod tests {
                 .recv(Vec::with_capacity(u16::MAX as usize))
                 .await
                 .unwrap();
+            let meta = meta.unwrap();
             let segments = meta.len / meta.stride;
             for i in 0..segments {
                 assert_eq!(
@@ -685,5 +690,29 @@ mod tests {
             src_ip: None,
         };
         test_send_recv(passive, active, content, transmit).await;
+    }
+
+    #[compio_macros::test]
+    async fn truncated() {
+        let passive = Socket::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()).unwrap();
+        let active = Socket::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()).unwrap();
+        for content in [&[0u8; 16][..], b"ok"] {
+            let transmit = Transmit {
+                destination: passive.local_addr().unwrap(),
+                ecn: None,
+                size: content.len(),
+                segment_size: None,
+                src_ip: None,
+            };
+            active.send(content, &transmit).await;
+        }
+
+        let (meta, _) = passive.recv(Vec::with_capacity(8)).await.unwrap();
+        assert!(meta.is_none());
+
+        let (meta, buf) = passive.recv(Vec::with_capacity(8)).await.unwrap();
+        let meta = meta.unwrap();
+        assert_eq!(&buf[..meta.len], b"ok");
+        assert_eq!(meta.remote, active.local_addr().unwrap());
     }
 }

@@ -334,7 +334,8 @@ impl EndpointInner {
                 BufResult(res, recv_buf) = recv_fut => {
                     let mut state = self.state.lock();
                     match res {
-                        Ok(meta) => state.handle_data(meta, &recv_buf, respond_fn),
+                        Ok(Some(meta)) => state.handle_data(meta, &recv_buf, respond_fn),
+                        Ok(None) => {}
                         Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
                         Err(e) => break Err(e),
                     }
