@@ -5,9 +5,6 @@ const path = require("node:path");
 const COMMENT_MARKER = "<!-- cargo-semver-checks: breaking-change -->";
 const LABEL = "breaking change";
 const MAX_REPORT_LENGTH = 50_000;
-const REMOVED_PACKAGE_REPORT = "Package removed from the current workspace.";
-
-const CHECKED_PACKAGES = new Set(["compio", "compio-driver"]);
 
 function stableFeatureNames(features) {
   const unstable = new Set();
@@ -41,30 +38,6 @@ function stableFeatureNames(features) {
     .sort();
 }
 
-function workspacePackages(metadata) {
-  const members = new Set(metadata.workspace_members);
-  return metadata.packages
-    .filter(
-      ({ id, name }) => members.has(id) && CHECKED_PACKAGES.has(name),
-    )
-    .map(({ features = {}, name }) => ({
-      name,
-      stableFeatures: stableFeatureNames(features),
-    }))
-    .sort(({ name: left }, { name: right }) => left.localeCompare(right));
-}
-
-function classifyPackages(currentPackages, baselinePackages) {
-  const current = new Map(
-    currentPackages.map((package) => [package.name, package]),
-  );
-  const baseline = new Set(baselinePackages.map(({ name }) => name));
-  return {
-    common: [...current.values()].filter(({ name }) => baseline.has(name)),
-    removed: [...baseline].filter((name) => !current.has(name)).sort(),
-  };
-}
-
 async function readWorkspacePackages(exec, manifestPath) {
   const result = await exec.getExecOutput(
     "cargo",
@@ -78,28 +51,26 @@ async function readWorkspacePackages(exec, manifestPath) {
     ],
     { silent: true },
   );
-  return workspacePackages(JSON.parse(result.stdout));
+  // --no-deps returns only workspace members. Cargo encodes publish = false as [].
+  return JSON.parse(result.stdout).packages.filter(
+    ({ publish }) => publish?.length !== 0,
+  );
 }
 
-async function checkPackage({
-  baselineRev,
-  core,
-  exec,
-  packageName,
-  stableFeatures,
-}) {
-  core.startGroup(`Checking ${packageName}`);
+async function checkPackage({ baselineDir, core, exec, name, features }) {
+  core.startGroup(`Checking ${name}`);
   const args = [
     "semver-checks",
     "check-release",
     "--package",
-    packageName,
-    "--baseline-rev",
-    baselineRev,
+    name,
+    "--baseline-root",
+    baselineDir,
     "--release-type",
     "minor",
     "--only-explicit-features",
   ];
+  const stableFeatures = stableFeatureNames(features);
   if (stableFeatures.length > 0) {
     args.push("--features", stableFeatures.join(","));
   }
@@ -127,7 +98,7 @@ async function checkPackage({
     ].join("\n");
   }
   throw new Error(
-    `cargo-semver-checks could not check ${packageName} (exit code ${result.exitCode}).`,
+    `cargo-semver-checks could not check ${name} (exit code ${result.exitCode}).`,
   );
 }
 
@@ -158,34 +129,27 @@ async function check({
       exec,
       path.join(baselineDir, "Cargo.toml"),
     );
-    const { common, removed } = classifyPackages(
-      currentPackages,
-      baselinePackages,
-    );
-    const breaking = [...removed];
-    const reports = new Map(
-      removed.map((name) => [name, REMOVED_PACKAGE_REPORT]),
-    );
+    const baselineNames = new Set(baselinePackages.map(({ name }) => name));
+    const reports = new Map();
 
-    if (removed.length > 0) {
-      core.info(`Removed workspace crates: ${removed.join(", ")}`);
-    }
-
-    for (const { name, stableFeatures } of common) {
+    for (const { name, features } of currentPackages) {
+      // A new crate has no baseline for cargo-semver-checks to compare.
+      if (!baselineNames.has(name)) {
+        continue;
+      }
       const packageReport = await checkPackage({
-        baselineRev,
+        baselineDir,
         core,
         exec,
-        packageName: name,
-        stableFeatures,
+        name,
+        features,
       });
       if (packageReport !== null) {
-        breaking.push(name);
         reports.set(name, packageReport);
       }
     }
 
-    breaking.sort();
+    const breaking = [...reports.keys()].sort();
     const report = breaking
       .map((name) => `[${name}]\n${reports.get(name)}`)
       .join("\n\n");
@@ -247,23 +211,44 @@ function readReport(reportPath) {
   return JSON.parse(fs.readFileSync(reportPath, "utf8"));
 }
 
-async function report({
-  crates,
-  diagnostics,
-  github,
-  context,
-  issueNumber = context.issue?.number,
-}) {
-  if (crates.length === 0) {
-    throw new Error("At least one breaking crate is required.");
-  }
-  if (!issueNumber) {
-    throw new Error("A pull request number is required.");
-  }
-  if (typeof diagnostics !== "string" || !diagnostics.trim()) {
-    throw new Error("Breaking change diagnostics are required.");
+async function findPullRequest(github, context) {
+  const run = context.payload.workflow_run;
+  if (!run.head_repository || !run.head_branch) {
+    return null;
   }
 
+  // Fork runs can have no PR association. Never take the target from the artifact.
+  const pulls = await github.paginate(github.rest.pulls.list, {
+    ...context.repo,
+    state: "all",
+    head: `${run.head_repository.owner.login}:${run.head_branch}`,
+    per_page: 100,
+  });
+  const matches = pulls.filter((pr) => {
+    const { head } = pr;
+    if (
+      head.repo?.id !== run.head_repository.id ||
+      head.ref !== run.head_branch ||
+      head.sha !== run.head_sha
+    ) {
+      return false;
+    }
+    if (run.pull_requests?.length) {
+      return run.pull_requests.some(({ number }) => number === pr.number);
+    }
+
+    // A PR closed during the check can share its head with a different base.
+    return (
+      pr.created_at <= run.created_at &&
+      (!pr.closed_at || pr.closed_at >= run.created_at)
+    );
+  });
+  return matches.length === 1 && matches[0].state === "open"
+    ? matches[0].number
+    : null;
+}
+
+async function report({ crates, diagnostics, github, context, issueNumber }) {
   const body = buildReportBody({ crates, diagnostics });
 
   await github.rest.issues.addLabels({
@@ -297,10 +282,15 @@ async function report({
   }
 }
 
-async function reportFromFile({ core, reportPath, ...options }) {
+async function reportFromFile({ core, reportPath, github, context }) {
   const { crates, report: diagnostics } = readReport(reportPath);
-  if (!Array.isArray(crates)) {
-    throw new Error("The breaking change report has no crate list.");
+  if (
+    !Array.isArray(crates) ||
+    !crates.every(
+      (name) => typeof name === "string" && /^[\p{XID_Continue}-]+$/u.test(name),
+    )
+  ) {
+    throw new Error("The breaking change report has an invalid crate list.");
   }
   if (crates.length === 0) {
     core.info("No breaking public API changes detected.");
@@ -310,17 +300,20 @@ async function reportFromFile({ core, reportPath, ...options }) {
     throw new Error("The breaking change report has no diagnostics.");
   }
 
-  await report({ crates, diagnostics, ...options });
+  const issueNumber = await findPullRequest(github, context);
+  if (!issueNumber) {
+    core.info("No unique open PR matches the checked head; skipping report.");
+    return false;
+  }
+
+  await report({ crates, diagnostics, github, context, issueNumber });
   return true;
 }
 
 module.exports = {
   buildReportBody,
   check,
-  classifyPackages,
   readReport,
-  report,
   reportFromFile,
   stableFeatureNames,
-  workspacePackages,
 };
