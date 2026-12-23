@@ -304,7 +304,8 @@ impl Socket {
                     (libc::IPPROTO_IP, libc::IP_RECVTOS) => ecn_bits = cmsg.data::<u8>()?,
                     #[cfg(unix)]
                     (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => {
-                        // NOTE: It's OK to use `c_int` instead of `u8` on Apple systems
+                        // NOTE: It's OK to use `c_int` instead of `u8` on Apple
+                        // systems
                         ecn_bits = cmsg.data::<libc::c_int>()? as u8
                     }
                     #[cfg(windows)]
@@ -328,8 +329,8 @@ impl Socket {
                     (WinSock::IPPROTO_IP, WinSock::IP_PKTINFO) => {
                         let pktinfo = cmsg.data::<WinSock::IN_PKTINFO>()?;
                         local_ip = Some(IpAddr::from(
-                            // SAFETY: S_addr is a valid representation of the union for IPv4
-                            // addresses
+                            // SAFETY: S_addr is a valid representation of the
+                            // union for IPv4 addresses
                             unsafe { pktinfo.ipi_addr.S_un.S_addr }.to_ne_bytes(),
                         ));
                     }
@@ -341,7 +342,8 @@ impl Socket {
                     #[cfg(windows)]
                     (WinSock::IPPROTO_IPV6, WinSock::IPV6_PKTINFO) => {
                         let pktinfo = cmsg.data::<WinSock::IN6_PKTINFO>()?;
-                        // SAFETY: Byte is a valid representation of the union for IPv6 addresses
+                        // SAFETY: Byte is a valid representation of the union
+                        // for IPv6 addresses
                         local_ip = Some(IpAddr::from(unsafe { pktinfo.ipi6_addr.u.Byte }));
                     }
 
