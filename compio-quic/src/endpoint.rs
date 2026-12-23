@@ -39,6 +39,7 @@ const MAX_RESPONSES: usize = 64;
 struct EndpointState {
     endpoint: quinn_proto::Endpoint,
     stopping: bool,
+    driver_exited: bool,
     connections: HashMap<ConnectionHandle, Sender<ConnectionEvent>>,
     close: Option<(VarInt, Bytes)>,
     incoming: VecDeque<quinn_proto::Incoming>,
@@ -105,7 +106,8 @@ impl EndpointState {
     }
 
     fn respond(&mut self, buf: Vec<u8>, transmit: Transmit) {
-        if self.responses.len() < MAX_RESPONSES {
+        // The driver only exits with handles left after a fatal socket error.
+        if !self.driver_exited && self.responses.len() < MAX_RESPONSES {
             self.responses.push_back((buf, transmit));
             self.wake_driver();
         }
@@ -135,7 +137,7 @@ impl EndpointState {
     }
 
     fn poll_incoming(&mut self, cx: &mut Context) -> Poll<Option<quinn_proto::Incoming>> {
-        if self.close.is_none() {
+        if self.close.is_none() && !self.driver_exited {
             if let Some(incoming) = self.incoming.pop_front() {
                 Poll::Ready(Some(incoming))
             } else {
@@ -160,7 +162,11 @@ impl EndpointState {
             tx.send(ConnectionEvent::Close(*error_code, reason.clone()))
                 .unwrap();
         }
-        self.connections.insert(handle, tx);
+        // Closing the channel right away ends the connection before it can
+        // send a handshake that no driver would see answered.
+        if !self.driver_exited {
+            self.connections.insert(handle, tx);
+        }
         Connecting::new(handle, conn, socket, events_tx, rx)
     }
 }
@@ -204,6 +210,7 @@ impl EndpointInner {
                     None,
                 ),
                 stopping: false,
+                driver_exited: false,
                 connections: HashMap::default(),
                 close: None,
                 incoming: VecDeque::new(),
@@ -228,7 +235,7 @@ impl EndpointInner {
     ) -> Result<Connecting, ConnectError> {
         let mut state = self.state.lock();
 
-        if state.stopping {
+        if state.stopping || state.driver_exited {
             return Err(ConnectError::EndpointStopping);
         }
         if remote.is_ipv6() && !self.ipv6 {
@@ -308,6 +315,20 @@ impl EndpointInner {
     async fn run(&self) -> io::Result<()> {
         // Same as quinn.
         const IO_LOOP_BOUND: usize = 160;
+
+        // Runs however the driver ends, including when its task is dropped.
+        struct ExitGuard<'a>(&'a EndpointInner);
+
+        impl Drop for ExitGuard<'_> {
+            fn drop(&mut self) {
+                let mut state = self.0.state.lock();
+                state.driver_exited = true;
+                state.connections.clear();
+                state.incoming_wakers.drain(..).for_each(Waker::wake);
+            }
+        }
+
+        let _exit = ExitGuard(self);
 
         let closing =
             |state: &EndpointState| self.ref_count.load(Ordering::Relaxed) == 0 && state.is_idle();
@@ -564,11 +585,11 @@ impl Endpoint {
     /// Wait for the next incoming connection attempt from a client.
     ///
     /// Yields [`Incoming`]s, or `None` if the endpoint is
-    /// [`close`](Self::close)d. [`Incoming`] can be `await`ed to obtain the
-    /// final [`Connection`](crate::Connection), or used to e.g. filter
-    /// connection attempts or force address validation, or converted into an
-    /// intermediate `Connecting` future which can be used to e.g. send 0.5-RTT
-    /// data.
+    /// [`close`](Self::close)d or its driver has exited. [`Incoming`] can be
+    /// `await`ed to obtain the final [`Connection`](crate::Connection), or used
+    /// to e.g. filter connection attempts or force address validation, or
+    /// converted into an intermediate `Connecting` future which can be used to
+    /// e.g. send 0.5-RTT data.
     pub async fn wait_incoming(&self) -> Option<Incoming> {
         future::poll_fn(|cx| self.inner.state.lock().poll_incoming(cx))
             .await

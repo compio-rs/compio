@@ -21,8 +21,8 @@ use futures_util::{
 #[cfg(rustls)]
 use quinn_proto::crypto::rustls::HandshakeData;
 use quinn_proto::{
-    ConnectionHandle, ConnectionStats, Dir, EndpointEvent, Side, StreamEvent, StreamId, VarInt,
-    congestion::Controller,
+    ConnectionHandle, ConnectionStats, Dir, EndpointEvent, Side, StreamEvent, StreamId,
+    TransportError, TransportErrorCode, VarInt, congestion::Controller,
 };
 use rustc_hash::FxHashMap as HashMap;
 use thiserror::Error;
@@ -203,7 +203,15 @@ impl ConnectionInner {
         future::poll_fn(|cx| {
             let mut state = self.state();
 
-            while let Poll::Ready(Some(event)) = event_stream.poll_next_unpin(cx) {
+            while let Poll::Ready(event) = event_stream.poll_next_unpin(cx) {
+                let Some(event) = event else {
+                    state.terminate(ConnectionError::TransportError(TransportError {
+                        code: TransportErrorCode::INTERNAL_ERROR,
+                        frame: None,
+                        reason: "endpoint driver exited".into(),
+                    }));
+                    return Poll::Ready(());
+                };
                 match event {
                     ConnectionEvent::Close(error_code, reason) => state.close(error_code, reason),
                     ConnectionEvent::Proto(event) => state.conn.handle_event(event),
