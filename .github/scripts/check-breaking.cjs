@@ -211,23 +211,44 @@ function readReport(reportPath) {
   return JSON.parse(fs.readFileSync(reportPath, "utf8"));
 }
 
-async function report({
-  crates,
-  diagnostics,
-  github,
-  context,
-  issueNumber = context.issue?.number,
-}) {
-  if (crates.length === 0) {
-    throw new Error("At least one breaking crate is required.");
-  }
-  if (!issueNumber) {
-    throw new Error("A pull request number is required.");
-  }
-  if (typeof diagnostics !== "string" || !diagnostics.trim()) {
-    throw new Error("Breaking change diagnostics are required.");
+async function findPullRequest(github, context) {
+  const run = context.payload.workflow_run;
+  if (!run.head_repository || !run.head_branch) {
+    return null;
   }
 
+  // Fork runs can have no PR association. Never take the target from the artifact.
+  const pulls = await github.paginate(github.rest.pulls.list, {
+    ...context.repo,
+    state: "all",
+    head: `${run.head_repository.owner.login}:${run.head_branch}`,
+    per_page: 100,
+  });
+  const matches = pulls.filter((pr) => {
+    const { head } = pr;
+    if (
+      head.repo?.id !== run.head_repository.id ||
+      head.ref !== run.head_branch ||
+      head.sha !== run.head_sha
+    ) {
+      return false;
+    }
+    if (run.pull_requests?.length) {
+      return run.pull_requests.some(({ number }) => number === pr.number);
+    }
+
+    // A PR closed during the check can share its head with a different base.
+    return (
+      pr.created_at <= run.created_at &&
+      (!pr.closed_at || pr.closed_at >= run.created_at)
+    );
+  });
+  return matches.length === 1 && matches[0].state === "open"
+    ? matches[0].number
+    : null;
+}
+
+async function report({ crates, diagnostics, github, context, issueNumber }) {
   const body = buildReportBody({ crates, diagnostics });
 
   await github.rest.issues.addLabels({
@@ -261,10 +282,15 @@ async function report({
   }
 }
 
-async function reportFromFile({ core, reportPath, ...options }) {
+async function reportFromFile({ core, reportPath, github, context }) {
   const { crates, report: diagnostics } = readReport(reportPath);
-  if (!Array.isArray(crates)) {
-    throw new Error("The breaking change report has no crate list.");
+  if (
+    !Array.isArray(crates) ||
+    !crates.every(
+      (name) => typeof name === "string" && /^[\p{XID_Continue}-]+$/u.test(name),
+    )
+  ) {
+    throw new Error("The breaking change report has an invalid crate list.");
   }
   if (crates.length === 0) {
     core.info("No breaking public API changes detected.");
@@ -274,7 +300,13 @@ async function reportFromFile({ core, reportPath, ...options }) {
     throw new Error("The breaking change report has no diagnostics.");
   }
 
-  await report({ crates, diagnostics, ...options });
+  const issueNumber = await findPullRequest(github, context);
+  if (!issueNumber) {
+    core.info("No unique open PR matches the checked head; skipping report.");
+    return false;
+  }
+
+  await report({ crates, diagnostics, github, context, issueNumber });
   return true;
 }
 
@@ -282,7 +314,6 @@ module.exports = {
   buildReportBody,
   check,
   readReport,
-  report,
   reportFromFile,
   stableFeatureNames,
 };

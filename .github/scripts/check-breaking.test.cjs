@@ -172,22 +172,56 @@ test("fails when cargo-semver-checks cannot complete", async () => {
   );
 });
 
-test("labels the PR and lists each breaking crate", async () => {
+const forkHead = {
+  repo: { id: 7, owner: { login: "contributor" } },
+  ref: "fix/buffer",
+  sha: "abc123",
+};
+
+const forkPr = {
+  number: 42,
+  head: forkHead,
+  state: "open",
+  created_at: "2026-12-23T09:00:00Z",
+  closed_at: null,
+};
+
+async function reportRun({
+  head = forkHead,
+  associated = [],
+  pulls,
+  crates = ["compio-runtime", "compio-net"],
+}) {
   const calls = [];
   const github = {
-    paginate: async () => [],
+    paginate: (method, args) => method(args),
     rest: {
+      pulls: {
+        list: async (args) => {
+          assert.equal(args.head, `${head.repo.owner.login}:${head.ref}`);
+          return pulls.filter(
+            (pr) => args.state === "all" || args.state === pr.state,
+          );
+        },
+      },
       issues: {
         addLabels: async (args) => calls.push(["addLabels", args]),
         createComment: async (args) => calls.push(["createComment", args]),
-        listComments: async () => {},
+        listComments: async () => [],
       },
     },
   };
   const context = {
-    issue: { number: 42 },
     repo: { owner: "compio-rs", repo: "compio" },
-    runId: 123,
+    payload: {
+      workflow_run: {
+        created_at: "2026-12-23T10:00:00Z",
+        head_repository: head.repo,
+        head_branch: head.ref,
+        head_sha: head.sha,
+        pull_requests: associated,
+      },
+    },
   };
 
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "compio-report-test-"));
@@ -195,27 +229,34 @@ test("labels the PR and lists each breaking crate", async () => {
   fs.writeFileSync(
     reportPath,
     JSON.stringify({
-      crates: ["compio-runtime", "compio-net"],
+      crates,
       report:
         "[compio-runtime]\n<breaking> runtime API\n\n[compio-net]\nremoved API",
     }),
   );
   try {
-    assert.equal(
-      await reportFromFile({
-        core: mockCore(),
-        github,
-        context,
-        issueNumber: 42,
-        reportPath,
-      }),
-      true,
-    );
+    const reported = await reportFromFile({
+      core: mockCore(),
+      github,
+      context,
+      reportPath,
+    });
+    return { calls, reported };
   } finally {
     fs.rmSync(tempDir, { force: true, recursive: true });
   }
+}
 
+test("labels and comments on the matching fork PR without a run association", async () => {
+  const { calls, reported } = await reportRun({
+    pulls: [forkPr],
+  });
+  assert.equal(reported, true);
+  const label = calls.find(([name]) => name === "addLabels")[1];
+  assert.equal(label.issue_number, 42);
+  assert.deepEqual(label.labels, ["breaking change"]);
   const comment = calls.find(([name]) => name === "createComment")[1];
+  assert.equal(comment.issue_number, 42);
   assert.match(comment.body, /- `compio-runtime`/);
   assert.match(comment.body, /- `compio-net`/);
   assert.match(comment.body, /`feat!: \.\.\.`/);
@@ -226,7 +267,75 @@ test("labels the PR and lists each breaking crate", async () => {
   assert.match(comment.body, /&lt;breaking&gt; runtime API/);
   assert.match(comment.body, /<\/code><\/pre>/);
   assert.doesNotMatch(comment.body, /workflow run|actions\/runs/);
-  assert.ok(calls.some(([name]) => name === "addLabels"));
-  assert.ok(!calls.some(([name]) => name === "getLabel"));
-  assert.ok(!calls.some(([name]) => name === "createLabel"));
+});
+
+test("uses the associated PR when the same head targets multiple bases", async () => {
+  const head = { ...forkHead, repo: { id: 1, owner: { login: "compio-rs" } } };
+  const { calls, reported } = await reportRun({
+    head,
+    associated: [{ number: 43 }],
+    pulls: [
+      { ...forkPr, head },
+      { ...forkPr, number: 43, head },
+    ],
+  });
+  assert.equal(reported, true);
+  assert.deepEqual(calls.map(([, args]) => args.issue_number), [43, 43]);
+});
+
+test("rejects markup in crate names from the fork artifact", async () => {
+  await assert.rejects(
+    reportRun({
+      pulls: [forkPr],
+      crates: ["compio`\n@someone"],
+    }),
+    /invalid crate list/,
+  );
+});
+
+test("closing one fork PR during the check cannot redirect its report", async () => {
+  const closed = {
+    ...forkPr,
+    state: "closed",
+    closed_at: "2026-12-23T10:02:00Z",
+  };
+  const otherBase = { ...forkPr, number: 43 };
+  for (const pulls of [[closed], [closed, otherBase]]) {
+    const { calls, reported } = await reportRun({ pulls });
+    assert.equal(reported, false);
+    assert.deepEqual(calls, []);
+  }
+});
+
+test("ignores PRs closed before or opened after the fork run began", async () => {
+  const { calls, reported } = await reportRun({
+    pulls: [
+      {
+        ...forkPr,
+        number: 41,
+        state: "closed",
+        closed_at: "2026-12-23T09:59:00Z",
+      },
+      forkPr,
+      { ...forkPr, number: 43, created_at: "2026-12-23T10:01:00Z" },
+    ],
+  });
+  assert.equal(reported, true);
+  assert.deepEqual(calls.map(([, args]) => args.issue_number), [42, 42]);
+});
+
+test("does not write to stale, unrelated, or ambiguous PRs", async () => {
+  for (const options of [
+    { pulls: [] },
+    { head: { ...forkHead, repo: null }, pulls: [forkPr] },
+    { pulls: [{ ...forkPr, head: { ...forkHead, repo: { id: 8 } } }] },
+    { pulls: [{ ...forkPr, head: { ...forkHead, ref: "other" } }] },
+    { pulls: [{ ...forkPr, head: { ...forkHead, sha: "newer" } }] },
+    { pulls: [forkPr, { ...forkPr, number: 43 }] },
+    { pulls: [forkPr], associated: [{ number: 43 }] },
+  ]) {
+    const { calls, reported } = await reportRun(options);
+    assert.equal(reported, false);
+    assert.deepEqual(calls, []);
+  }
 });
