@@ -701,6 +701,29 @@ impl Connection {
         future::poll_fn(|cx| self.poll_recv_datagram(cx)).await
     }
 
+    /// Receive multiple application datagrams. Waits for at least one, then
+    /// fills `bufs` with as many as are available and returns how many were
+    /// written.
+    pub async fn recv_datagrams(&self, bufs: &mut [Bytes]) -> Result<usize, ConnectionError> {
+        if bufs.is_empty() {
+            return Ok(0);
+        }
+        future::poll_fn(|cx| {
+            let mut state = self.0.try_state()?;
+            let mut datagrams = state.conn.datagrams();
+            let n = bufs
+                .iter_mut()
+                .map_while(|buf| datagrams.recv().map(|datagram| *buf = datagram))
+                .count();
+            if n > 0 {
+                return Poll::Ready(Ok(n));
+            }
+            register(&mut state.datagram_received, cx.waker());
+            Poll::Pending
+        })
+        .await
+    }
+
     fn try_send_datagram(
         &self,
         cx: Option<&mut Context>,
