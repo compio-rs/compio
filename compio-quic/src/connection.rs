@@ -131,6 +131,14 @@ fn wake_all_streams(wakers: &mut HashMap<StreamId, Waker>) {
     wakers.drain().for_each(|(_, waker)| waker.wake())
 }
 
+// Polled again by the same task, e.g. from h3 or a `select!` loop, a waiter
+// must not register another waker each time.
+fn register(wakers: &mut VecDeque<Waker>, waker: &Waker) {
+    if !wakers.iter().any(|w| w.will_wake(waker)) {
+        wakers.push_back(waker.clone());
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ConnectionInner {
     state: Mutex<ConnectionState>,
@@ -677,7 +685,7 @@ impl Connection {
         if let Some(bytes) = state.conn.datagrams().recv() {
             return Poll::Ready(Ok(bytes));
         }
-        state.datagram_received.push_back(cx.waker().clone());
+        register(&mut state.datagram_received, cx.waker());
         Poll::Pending
     }
 
@@ -709,9 +717,7 @@ impl Connection {
                 Disabled => Ok(SendDatagramError::Disabled),
                 TooLarge => Ok(SendDatagramError::TooLarge),
                 Blocked(data) => {
-                    state
-                        .datagrams_unblocked
-                        .push_back(cx.unwrap().waker().clone());
+                    register(&mut state.datagrams_unblocked, cx.unwrap().waker());
                     Err(data)
                 }
             })?;
@@ -765,7 +771,7 @@ impl Connection {
             )))
         } else {
             if let Some(cx) = cx {
-                state.stream_available[dir as usize].push_back(cx.waker().clone());
+                register(&mut state.stream_available[dir as usize], cx.waker());
             }
             Poll::Pending
         }
@@ -841,7 +847,7 @@ impl Connection {
             state.wake();
             Poll::Ready(Ok((stream, state.conn.is_handshaking())))
         } else {
-            state.stream_opened[dir as usize].push_back(cx.waker().clone());
+            register(&mut state.stream_opened[dir as usize], cx.waker());
             Poll::Pending
         }
     }
