@@ -19,7 +19,7 @@ use compio_net::ToSocketAddrsAsync;
 use compio_net::UdpSocket;
 use compio_runtime::{JoinHandle, SpawnMeta};
 use flume::{Receiver, Sender, unbounded};
-use futures_util::{FutureExt, StreamExt, future, select_biased, task::AtomicWaker};
+use futures_util::{StreamExt, future, task::AtomicWaker};
 use quinn_proto::{
     ClientConfig, ConnectError, ConnectionError, ConnectionHandle, DatagramEvent, EndpointConfig,
     EndpointEvent, ServerConfig, Transmit, VarInt,
@@ -300,58 +300,62 @@ impl EndpointInner {
     }
 
     async fn run(&self) -> io::Result<()> {
+        // Same as quinn.
+        const IO_LOOP_BOUND: usize = 160;
+
         let respond_fn = |buf: Vec<u8>, transmit: Transmit| self.respond(buf, transmit);
 
-        let mut recv_fut = pin!(
-            self.socket
-                .recv(Vec::with_capacity(
-                    self.state
-                        .lock()
-                        .endpoint
-                        .config()
-                        .get_max_udp_payload_size()
-                        .min(64 * 1024) as usize
-                        * self.socket.max_gro_segments(),
-                ))
-                .fuse()
+        let mut recv = pin!(
+            self.socket.recv(Vec::with_capacity(
+                self.state
+                    .lock()
+                    .endpoint
+                    .config()
+                    .get_max_udp_payload_size()
+                    .min(64 * 1024) as usize
+                    * self.socket.max_gro_segments(),
+            ))
         );
+        let mut events = self.events.1.stream();
 
-        let mut event_stream = self.events.1.stream().ready_chunks(100);
-
-        loop {
-            // `select_biased!` polls the branches in this order, so the outcome
-            // depends only on which sources are ready. Connection events come
-            // first, so received datagrams see up-to-date connection state and
-            // a flood of datagrams cannot hold them back.
-            let mut state = select_biased! {
-                events = event_stream.select_next_some() => {
-                    let mut state = self.state.lock();
-                    for (ch, event) in events {
-                        state.handle_event(ch, event);
-                    }
-                    state
-                },
-                BufResult(res, recv_buf) = recv_fut => {
-                    let mut state = self.state.lock();
-                    match res {
-                        Ok(Some(meta)) => state.handle_data(meta, &recv_buf, respond_fn),
-                        Ok(None) => {}
-                        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
-                        Err(e) => break Err(e),
-                    }
-                    recv_fut.set(self.socket.recv(recv_buf).fuse());
-                    state
-                },
-            };
-
-            if state.exit_on_idle && state.is_idle() {
-                break Ok(());
+        poll_fn(|cx| {
+            // Events first, so datagrams see up-to-date connection state.
+            let mut handled = 0;
+            {
+                let mut state = self.state.lock();
+                while handled < IO_LOOP_BOUND
+                    && let Poll::Ready(Some((ch, event))) = events.poll_next_unpin(cx)
+                {
+                    state.handle_event(ch, event);
+                    handled += 1;
+                }
+                if state.exit_on_idle && state.is_idle() {
+                    return Poll::Ready(Ok(()));
+                }
             }
+
+            // Drain fully, or the socket may overflow while others run.
+            while let Poll::Ready(BufResult(res, buf)) = recv.as_mut().poll(cx) {
+                match res {
+                    Ok(Some(meta)) => self.state.lock().handle_data(meta, &buf, respond_fn),
+                    Ok(None) => {}
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+                recv.set(self.socket.recv(buf));
+            }
+
+            let mut state = self.state.lock();
             if !state.incoming.is_empty() {
                 let n = state.incoming.len().min(state.incoming_wakers.len());
                 state.incoming_wakers.drain(..n).for_each(Waker::wake);
             }
-        }
+            if handled == IO_LOOP_BOUND {
+                cx.waker().wake_by_ref();
+            }
+            Poll::Pending
+        })
+        .await
     }
 }
 
