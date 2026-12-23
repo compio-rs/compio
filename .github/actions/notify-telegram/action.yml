@@ -30,8 +30,16 @@ runs:
           exit 0
         fi
 
-        curl --fail --silent --show-error --max-time 30 \
+        curl --fail-with-body --silent --show-error --max-time 30 \
           --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" \
           --data-urlencode "text=Nightly CI failed at ${HEAD_SHA:0:12}: $RUN_URL" \
           "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/sendMessage" |
-          jq -e '.ok == true' > /dev/null
+          jq -e '
+            if .ok == true then true
+            else
+              (.description // "unknown error")
+              | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A")
+              | "::error::Telegram sendMessage: \(.)\n"
+              | halt_error(1)
+            end
+          ' > /dev/null
