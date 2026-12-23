@@ -61,6 +61,10 @@ bitflags::bitflags! {
 
         /// Do not hand operations to a ring that cannot submit them yet.
         const DISABLED = 1 << 3;
+
+        /// In-flight operations have already been cancelled and drained for
+        /// drop.
+        const SHUTDOWN = 1 << 4;
     }
 }
 
@@ -681,6 +685,19 @@ impl Driver {
         self.inner.submitter().submit_with_args(1, &args)?;
         Ok(())
     }
+
+    /// Cancel and reap in-flight ring operations before releasing resources
+    /// (such as the buffer ring) that those operations may still reference.
+    ///
+    /// Returns `true` if every in-flight operation has been reaped.
+    pub(crate) fn shutdown_for_drop(&mut self) -> bool {
+        if !self.flags.contains(DriverFlags::SHUTDOWN) {
+            self.flags.insert(DriverFlags::SHUTDOWN);
+            let deadline = self.shutdown(self.drop_timeout);
+            self.pool.drain_for_drop(deadline);
+        }
+        self.in_flight.is_empty()
+    }
 }
 
 impl AsRawFd for Driver {
@@ -712,8 +729,7 @@ impl CancelOnDrop for Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        let deadline = self.shutdown(self.drop_timeout);
-        self.pool.drain_for_drop(deadline);
+        self.shutdown_for_drop();
     }
 }
 

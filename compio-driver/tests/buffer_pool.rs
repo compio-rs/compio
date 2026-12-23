@@ -271,3 +271,88 @@ fn buffer_ref_set_capacity_ignores_oversized_and_zero() {
         assert_eq!(buf.as_init(), data);
     }
 }
+
+#[cfg(io_uring)]
+#[test]
+fn buffer_pool_drop_waits_for_inflight_managed_op() {
+    use std::{
+        mem::MaybeUninit,
+        net::UdpSocket,
+        ptr::NonNull,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use compio_driver::{
+        AsFd, AsSocketState, BorrowedFd, BoxAllocator, BufferAllocator, DriverType, op::RecvManaged,
+    };
+    use rustix::net::RecvFlags;
+
+    static STEP: AtomicUsize = AtomicUsize::new(0);
+    static FIRST_DEALLOC_STEP: AtomicUsize = AtomicUsize::new(0);
+    static DEALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static OP_DROP_STEP: AtomicUsize = AtomicUsize::new(0);
+
+    struct OrderedAllocator;
+
+    impl BufferAllocator for OrderedAllocator {
+        fn allocate(len: u32) -> NonNull<MaybeUninit<u8>> {
+            BoxAllocator::allocate(len)
+        }
+
+        unsafe fn deallocate(ptr: NonNull<MaybeUninit<u8>>, len: u32) {
+            let step = STEP.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ =
+                FIRST_DEALLOC_STEP.compare_exchange(0, step, Ordering::SeqCst, Ordering::SeqCst);
+            DEALLOC_COUNT.fetch_add(1, Ordering::SeqCst);
+            unsafe { BoxAllocator::deallocate(ptr, len) };
+        }
+    }
+
+    struct DropProbe(UdpSocket);
+
+    impl AsFd for DropProbe {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.0.as_fd()
+        }
+    }
+
+    impl AsSocketState for DropProbe {}
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            let step = STEP.fetch_add(1, Ordering::SeqCst) + 1;
+            OP_DROP_STEP.store(step, Ordering::SeqCst);
+        }
+    }
+
+    let mut driver = ProactorBuilder::new()
+        .driver_type(DriverType::IoUring)
+        .buffer_pool_allocator::<OrderedAllocator>()
+        .buffer_pool_size(NonZeroU16::new(2).unwrap())
+        .buffer_pool_buffer_len(256)
+        .build()
+        .unwrap();
+    if !driver.driver_type().is_iouring() {
+        return;
+    }
+
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let pool = driver.buffer_pool().unwrap();
+    let op = RecvManaged::new(DropProbe(socket), &pool, 256, RecvFlags::empty()).unwrap();
+    let PushEntry::Pending(_) = driver.push(op) else {
+        panic!("expected pending RecvManaged");
+    };
+    driver.flush();
+
+    drop(driver);
+
+    let op_drop_step = OP_DROP_STEP.load(Ordering::SeqCst);
+    let first_dealloc_step = FIRST_DEALLOC_STEP.load(Ordering::SeqCst);
+    assert!(op_drop_step > 0, "in-flight op was not dropped");
+    assert_eq!(DEALLOC_COUNT.load(Ordering::SeqCst), 2);
+    assert!(
+        op_drop_step < first_dealloc_step,
+        "buffer pool freed at step {first_dealloc_step} before in-flight op was cancelled and \
+         dropped at step {op_drop_step}"
+    );
+}

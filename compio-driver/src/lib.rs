@@ -114,6 +114,16 @@ impl Drop for Proactor {
             return;
         };
         debug_assert!(buffer_pool.is_unique()); // Just in case. Shouldn't happen
+        #[cfg(io_uring)]
+        if let Some(driver) = self.driver.as_iour_mut()
+            && !driver.shutdown_for_drop()
+        {
+            // In-flight operations did not finish cancelling within
+            // `drop_timeout` and may still reference buffers from the pool.
+            // Leak the buffer ring and idle slots rather than freeing memory
+            // the kernel can still write to.
+            return;
+        }
         _ = unsafe { buffer_pool.release(&mut self.driver) };
     }
 }
