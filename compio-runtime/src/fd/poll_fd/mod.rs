@@ -130,6 +130,9 @@ impl<T: AsFd + 'static> PollFd<T> {
         cx: &mut Context,
         mut f: impl FnMut(&T) -> io::Result<R>,
     ) -> Poll<io::Result<R>> {
+        if self.0.has_read_wait() {
+            std::task::ready!(self.poll_accept_ready(cx))?;
+        }
         loop {
             match f(&self.0) {
                 Ok(result) => break Poll::Ready(Ok(result)),
@@ -147,6 +150,9 @@ impl<T: AsFd + 'static> PollFd<T> {
         cx: &mut Context,
         mut f: impl FnMut(&T) -> io::Result<R>,
     ) -> Poll<io::Result<R>> {
+        if self.0.has_read_wait() {
+            std::task::ready!(self.poll_read_ready(cx))?;
+        }
         loop {
             match f(&self.0) {
                 Ok(result) => break Poll::Ready(Ok(result)),
@@ -164,6 +170,9 @@ impl<T: AsFd + 'static> PollFd<T> {
         cx: &mut Context,
         mut f: impl FnMut(&T) -> io::Result<R>,
     ) -> Poll<io::Result<R>> {
+        if self.0.has_write_wait() {
+            std::task::ready!(self.poll_write_ready(cx))?;
+        }
         loop {
             match f(&self.0) {
                 Ok(result) => break Poll::Ready(Ok(result)),

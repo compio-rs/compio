@@ -66,6 +66,16 @@ pub fn writev(fd: BorrowedFd<'_>, bufs: &[io::IoSlice<'_>]) -> io::Result<usize>
 }
 
 impl<T: AsFd + 'static> PollFd<T> {
+    // A wait left by an earlier call is settled before the next syscall: while
+    // it is pending the syscall would block, and once completed it is stale.
+    pub fn has_read_wait(&self) -> bool {
+        self.read_submit.borrow().is_some()
+    }
+
+    pub fn has_write_wait(&self) -> bool {
+        self.write_submit.borrow().is_some()
+    }
+
     pub fn poll_read_ready(&self, cx: &mut Context) -> Poll<io::Result<()>> {
         let mut read_submit = self.read_submit.borrow_mut();
         loop {
