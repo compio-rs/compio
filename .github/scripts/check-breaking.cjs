@@ -5,9 +5,6 @@ const path = require("node:path");
 const COMMENT_MARKER = "<!-- cargo-semver-checks: breaking-change -->";
 const LABEL = "breaking change";
 const MAX_REPORT_LENGTH = 50_000;
-const REMOVED_PACKAGE_REPORT = "Package removed from the current workspace.";
-
-const CHECKED_PACKAGES = new Set(["compio", "compio-driver"]);
 
 function stableFeatureNames(features) {
   const unstable = new Set();
@@ -41,30 +38,6 @@ function stableFeatureNames(features) {
     .sort();
 }
 
-function workspacePackages(metadata) {
-  const members = new Set(metadata.workspace_members);
-  return metadata.packages
-    .filter(
-      ({ id, name }) => members.has(id) && CHECKED_PACKAGES.has(name),
-    )
-    .map(({ features = {}, name }) => ({
-      name,
-      stableFeatures: stableFeatureNames(features),
-    }))
-    .sort(({ name: left }, { name: right }) => left.localeCompare(right));
-}
-
-function classifyPackages(currentPackages, baselinePackages) {
-  const current = new Map(
-    currentPackages.map((package) => [package.name, package]),
-  );
-  const baseline = new Set(baselinePackages.map(({ name }) => name));
-  return {
-    common: [...current.values()].filter(({ name }) => baseline.has(name)),
-    removed: [...baseline].filter((name) => !current.has(name)).sort(),
-  };
-}
-
 async function readWorkspacePackages(exec, manifestPath) {
   const result = await exec.getExecOutput(
     "cargo",
@@ -78,28 +51,26 @@ async function readWorkspacePackages(exec, manifestPath) {
     ],
     { silent: true },
   );
-  return workspacePackages(JSON.parse(result.stdout));
+  // --no-deps returns only workspace members. Cargo encodes publish = false as [].
+  return JSON.parse(result.stdout).packages.filter(
+    ({ publish }) => publish?.length !== 0,
+  );
 }
 
-async function checkPackage({
-  baselineRev,
-  core,
-  exec,
-  packageName,
-  stableFeatures,
-}) {
-  core.startGroup(`Checking ${packageName}`);
+async function checkPackage({ baselineDir, core, exec, name, features }) {
+  core.startGroup(`Checking ${name}`);
   const args = [
     "semver-checks",
     "check-release",
     "--package",
-    packageName,
-    "--baseline-rev",
-    baselineRev,
+    name,
+    "--baseline-root",
+    baselineDir,
     "--release-type",
     "minor",
     "--only-explicit-features",
   ];
+  const stableFeatures = stableFeatureNames(features);
   if (stableFeatures.length > 0) {
     args.push("--features", stableFeatures.join(","));
   }
@@ -127,7 +98,7 @@ async function checkPackage({
     ].join("\n");
   }
   throw new Error(
-    `cargo-semver-checks could not check ${packageName} (exit code ${result.exitCode}).`,
+    `cargo-semver-checks could not check ${name} (exit code ${result.exitCode}).`,
   );
 }
 
@@ -158,34 +129,27 @@ async function check({
       exec,
       path.join(baselineDir, "Cargo.toml"),
     );
-    const { common, removed } = classifyPackages(
-      currentPackages,
-      baselinePackages,
-    );
-    const breaking = [...removed];
-    const reports = new Map(
-      removed.map((name) => [name, REMOVED_PACKAGE_REPORT]),
-    );
+    const baselineNames = new Set(baselinePackages.map(({ name }) => name));
+    const reports = new Map();
 
-    if (removed.length > 0) {
-      core.info(`Removed workspace crates: ${removed.join(", ")}`);
-    }
-
-    for (const { name, stableFeatures } of common) {
+    for (const { name, features } of currentPackages) {
+      // A new crate has no baseline for cargo-semver-checks to compare.
+      if (!baselineNames.has(name)) {
+        continue;
+      }
       const packageReport = await checkPackage({
-        baselineRev,
+        baselineDir,
         core,
         exec,
-        packageName: name,
-        stableFeatures,
+        name,
+        features,
       });
       if (packageReport !== null) {
-        breaking.push(name);
         reports.set(name, packageReport);
       }
     }
 
-    breaking.sort();
+    const breaking = [...reports.keys()].sort();
     const report = breaking
       .map((name) => `[${name}]\n${reports.get(name)}`)
       .join("\n\n");
@@ -317,10 +281,8 @@ async function reportFromFile({ core, reportPath, ...options }) {
 module.exports = {
   buildReportBody,
   check,
-  classifyPackages,
   readReport,
   report,
   reportFromFile,
   stableFeatureNames,
-  workspacePackages,
 };

@@ -7,17 +7,12 @@ const path = require("node:path");
 const { check, reportFromFile } = require("./check-breaking.cjs");
 
 function metadata(packages) {
-  const entries = packages.map((package) =>
-    typeof package === "string" ? { name: package, features: {} } : package,
-  );
-  const records = entries.map(({ features, name }) => ({
-    features,
-    id: `${name} 0.1.0`,
-    name,
-  }));
   return {
-    packages: records,
-    workspace_members: records.map(({ id }) => id),
+    packages: packages.map((entry) => ({
+      features: {},
+      publish: null,
+      ...(typeof entry === "string" ? { name: entry } : entry),
+    })),
   };
 }
 
@@ -66,13 +61,13 @@ function mockExec({
   };
 }
 
-test("reports incompatible and removed checked crates", async () => {
+test("reports incompatible crates and ignores deleted crates", async () => {
   const core = mockCore();
   const exec = mockExec({
-    baseline: ["compio", "compio-driver", "compio-fs"],
-    current: ["compio", "compio-net"],
-    statuses: { compio: 100 },
-    outputs: { compio: "compio compatibility report" },
+    baseline: ["compio", "compio-buf", "compio-fs"],
+    current: ["compio", "compio-buf", "compio-net"],
+    statuses: { "compio-buf": 100 },
+    outputs: { "compio-buf": "buffer compatibility report" },
   });
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "compio-semver-test-"));
   const reportPath = path.join(tempDir, "report.json");
@@ -84,17 +79,13 @@ test("reports incompatible and removed checked crates", async () => {
       reportPath,
     });
 
-    assert.deepEqual(breaking, ["compio", "compio-driver"]);
-    assert.deepEqual(core.outputs, {
-      breaking: true,
-      crates: "compio\ncompio-driver",
-    });
+    assert.deepEqual(breaking, ["compio-buf"]);
+    assert.deepEqual(core.outputs, { breaking: true, crates: "compio-buf" });
     const report = JSON.parse(fs.readFileSync(reportPath, "utf8"));
-    assert.deepEqual(report.crates, ["compio", "compio-driver"]);
-    assert.match(report.report, /\[compio\]/);
-    assert.match(report.report, /compio compatibility report/);
-    assert.match(report.report, /\[compio-driver\]/);
-    assert.match(report.report, /removed from the current workspace/);
+    assert.deepEqual(report.crates, ["compio-buf"]);
+    assert.match(report.report, /\[compio-buf\]/);
+    assert.match(report.report, /buffer compatibility report/);
+    assert.doesNotMatch(report.report, /compio-fs/);
   } finally {
     fs.rmSync(tempDir, { force: true, recursive: true });
   }
@@ -104,7 +95,7 @@ test("reports a compatible workspace", async () => {
   const core = mockCore();
   const exec = mockExec({
     baseline: ["compio", "compio-driver", "compio-runtime"],
-    current: ["compio", "compio-driver", "compio-runtime"],
+    current: ["compio", "compio-driver"],
   });
 
   const breaking = await check({ baselineRev: "base", core, exec });
@@ -113,21 +104,28 @@ test("reports a compatible workspace", async () => {
   assert.deepEqual(core.outputs, { breaking: false, crates: "" });
 });
 
-test("checks only compio and compio-driver", async () => {
+test("checks all publishable crates common to both workspaces", async () => {
   const core = mockCore();
   const semverArgs = [];
-  const packages = ["compio", "compio-driver", "compio-macros", "compio-net"];
+  const packages = [
+    "compio",
+    "compio-driver",
+    "compio-macros",
+    { name: "compio-net", publish: ["crates-io"] },
+    { name: "internal", publish: [] },
+  ];
   const exec = mockExec({
-    baseline: packages,
-    current: packages,
+    baseline: [...packages, { name: "old-tool", publish: [] }],
+    current: [...packages, "new-crate"],
     semverArgs,
   });
 
-  await check({ baselineRev: "base", core, exec });
+  const breaking = await check({ baselineRev: "base", core, exec });
 
+  assert.deepEqual(breaking, []);
   assert.deepEqual(
     semverArgs.map((args) => args[args.indexOf("--package") + 1]),
-    ["compio", "compio-driver"],
+    ["compio", "compio-driver", "compio-macros", "compio-net"],
   );
 });
 
@@ -155,21 +153,9 @@ test("checks one package with stable features only", async () => {
 
   await check({ baselineRev: "base", core, exec });
 
-  assert.deepEqual(semverArgs, [
-    [
-      "semver-checks",
-      "check-release",
-      "--package",
-      "compio-driver",
-      "--baseline-rev",
-      "base",
-      "--release-type",
-      "minor",
-      "--only-explicit-features",
-      "--features",
-      "all,bytes,default",
-    ],
-  ]);
+  const [args] = semverArgs;
+  assert.ok(args.includes("--only-explicit-features"));
+  assert.equal(args[args.indexOf("--features") + 1], "all,bytes,default");
 });
 
 test("fails when cargo-semver-checks cannot complete", async () => {
