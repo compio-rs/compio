@@ -134,6 +134,71 @@ async fn timeout_read() {
     .unwrap_err();
 }
 
+#[cfg(target_os = "linux")]
+#[compio_macros::test]
+async fn async_fd_file_position() {
+    use compio_driver::DriverType;
+    use compio_io::{AsyncWrite, AsyncWriteExt};
+    use compio_runtime::{Runtime, fd::AsyncFd};
+
+    if Runtime::with_current(|r| r.driver_type()) != DriverType::IoUring {
+        return;
+    }
+
+    let mut input = tempfile();
+    input.write_all(b"abcdefgh").unwrap();
+
+    let mut fd = AsyncFd::new(std::fs::File::open(input.path()).unwrap()).unwrap();
+    let ((), first) = fd.read_exact(Vec::with_capacity(2)).await.unwrap();
+    let ((), second) = fd.read_exact(Vec::with_capacity(2)).await.unwrap();
+    assert_eq!(first, b"ab");
+    assert_eq!(second, b"cd");
+
+    let output = tempfile();
+    let mut fd = AsyncFd::new(std::fs::File::create(output.path()).unwrap()).unwrap();
+    fd.write_all("first line\n").await.unwrap();
+    fd.write_all("second\n").await.unwrap();
+    fd.write_vectored(["third", "\n"]).await.unwrap();
+    assert_eq!(
+        std::fs::read(output.path()).unwrap(),
+        b"first line\nsecond\nthird\n"
+    );
+}
+
+#[cfg(unix)]
+#[compio_macros::test]
+async fn read_vectored_at_into_capacity() {
+    use compio_io::AsyncReadAt;
+
+    let mut input = tempfile();
+    input.write_all(b"abcdefgh").unwrap();
+
+    let file = File::open(input.path()).await.unwrap();
+    let (n, bufs) = file
+        .read_vectored_at([Vec::with_capacity(2), Vec::with_capacity(2)], 2)
+        .await
+        .unwrap();
+    assert_eq!(n, 4);
+    assert_eq!(bufs, [b"cd", b"ef"]);
+}
+
+#[cfg(unix)]
+#[compio_macros::test]
+async fn pipe_read_vectored_into_capacity() {
+    use compio_fs::pipe::anonymous;
+    use compio_io::{AsyncRead, AsyncWriteExt};
+
+    let (mut rx, mut tx) = anonymous().await.unwrap();
+    tx.write_all("abcd").await.unwrap();
+
+    let (n, bufs) = rx
+        .read_vectored([Vec::with_capacity(2), Vec::with_capacity(2)])
+        .await
+        .unwrap();
+    assert_eq!(n, 4);
+    assert_eq!(bufs, [b"ab", b"cd"]);
+}
+
 #[compio_macros::test]
 async fn drop_open() {
     let tempfile = tempfile();

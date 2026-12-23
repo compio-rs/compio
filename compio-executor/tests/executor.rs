@@ -124,32 +124,13 @@ fn test_cancel_before_poll_returns_canceled() {
 fn test_cancel_during_execution_returns_canceled() {
     setup_log();
 
-    block_on(async {
-        let entered = std::rc::Rc::new(Cell::new(false));
-        let done = std::rc::Rc::new(Cell::new(false));
+    let handle = spawn(std::future::pending::<()>());
 
-        let entered_task = entered.clone();
-        let done_task = done.clone();
+    // Poll the task once before cancelling it.
+    EXE.with(|exe| exe.tick());
+    assert!(!handle.is_finished());
 
-        let handle = spawn(async move {
-            entered_task.set(true);
-            yield_now().await;
-            done_task.set(true);
-            42usize
-        });
-
-        while !entered.get() {
-            yield_now().await;
-        }
-
-        let res = handle.cancel().await;
-
-        assert!(res.is_none());
-        assert!(
-            !done.get(),
-            "future should be dropped after cancellation before completing"
-        );
-    });
+    assert!(block_on(handle.cancel()).is_none());
 }
 
 #[test]
@@ -178,6 +159,61 @@ fn test_join_handle_drop_cancels_task() {
             "dropping JoinHandle should cancel and prevent completion"
         );
     });
+}
+
+#[test]
+fn unclaimed_result_drops_on_executor_thread() {
+    use std::{marker::PhantomData, rc::Rc, sync::mpsc, thread};
+
+    struct Output(mpsc::Sender<thread::ThreadId>, PhantomData<Rc<()>>);
+
+    impl Drop for Output {
+        fn drop(&mut self) {
+            self.0.send(thread::current().id()).unwrap();
+        }
+    }
+
+    enum Release {
+        Before,
+        After,
+        DuringPoll,
+    }
+
+    for release in [Release::Before, Release::After, Release::DuringPoll] {
+        let exe = Executor::new();
+        let (tx, rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let slot = Rc::new(Cell::new(None));
+        let own_handle = slot.clone();
+        let handle = exe.spawn(async move {
+            std::future::poll_fn(|cx| {
+                wake_tx.send(cx.waker().clone()).unwrap();
+                Poll::Ready(())
+            })
+            .await;
+            drop(own_handle.take());
+            Output(tx, PhantomData)
+        });
+
+        match release {
+            Release::Before => {
+                handle.detach();
+                exe.tick();
+            }
+            Release::After => {
+                exe.tick();
+                handle.detach();
+            }
+            Release::DuringPoll => {
+                slot.set(Some(handle));
+                exe.tick();
+            }
+        }
+
+        let waker = wake_rx.try_recv().unwrap();
+        thread::spawn(move || drop(waker)).join().unwrap();
+        assert_eq!(rx.try_recv().unwrap(), thread::current().id());
+    }
 }
 
 #[test]
@@ -216,8 +252,8 @@ fn test_panic_does_not_affect_other_tasks() {
         let run_count = std::rc::Rc::new(Cell::new(0));
         let run_count_task = run_count.clone();
 
-        // This task will panic. We detach it so we aren't waiting on it specifically,
-        // but we want to make sure the executor keeps ticking.
+        // This task will panic. We detach it so we aren't waiting on it
+        // specifically, but we want to make sure the executor keeps ticking.
         spawn(async {
             panic!("intentional panic");
         })
@@ -255,4 +291,95 @@ fn test_join_result_resume_unwind() {
 
         assert_eq!(*msg, "resume_unwind panic");
     });
+}
+
+#[test]
+fn test_replaced_waker_can_reenter_executor() {
+    use std::{sync::Arc, task::Wake};
+
+    struct OnDrop(fn(&Executor));
+
+    impl Wake for OnDrop {
+        fn wake(self: Arc<Self>) {
+            unreachable!("the old waker was replaced");
+        }
+    }
+
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            EXE.with(self.0);
+        }
+    }
+
+    let replace = |on_drop| {
+        let mut handle = pin!(spawn(std::future::ready(114514)));
+        let old = Waker::from(Arc::new(OnDrop(on_drop)));
+        assert!(
+            handle
+                .as_mut()
+                .poll(&mut Context::from_waker(&old))
+                .is_pending()
+        );
+        drop(old);
+
+        handle
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+    };
+
+    assert!(matches!(
+        replace(Executor::clear),
+        Poll::Ready(Err(JoinError::Cancelled))
+    ));
+    assert!(matches!(
+        replace(|exe| {
+            exe.tick();
+        }),
+        Poll::Ready(Ok(114514))
+    ));
+}
+
+#[test]
+fn test_clear_with_join_handle_in_task() {
+    setup_log();
+
+    let exe = std::rc::Rc::new(Executor::new());
+    let inner = exe.clone();
+    exe.spawn(async move {
+        let _ = inner.spawn(std::future::pending::<()>()).await;
+    })
+    .detach();
+    exe.tick();
+    assert_eq!(std::rc::Rc::strong_count(&exe), 2);
+
+    exe.clear();
+    assert_eq!(std::rc::Rc::strong_count(&exe), 1);
+    assert!(!exe.has_task());
+}
+
+#[test]
+fn test_clear_with_spawn_on_drop() {
+    setup_log();
+
+    struct SpawnOnDrop(std::rc::Rc<Executor>);
+
+    impl Drop for SpawnOnDrop {
+        fn drop(&mut self) {
+            self.0.spawn(std::future::pending::<()>()).detach();
+        }
+    }
+
+    let exe = std::rc::Rc::new(Executor::new());
+    let guard = SpawnOnDrop(exe.clone());
+    exe.spawn(async move {
+        let _guard = guard;
+        std::future::pending::<()>().await;
+    })
+    .detach();
+    exe.tick();
+    assert_eq!(std::rc::Rc::strong_count(&exe), 2);
+
+    exe.clear();
+    assert_eq!(std::rc::Rc::strong_count(&exe), 1);
+    assert!(!exe.has_task());
 }

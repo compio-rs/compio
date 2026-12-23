@@ -257,12 +257,25 @@ impl Proactor {
 
     /// Push an operation into the driver with user-defined [`Extra`], and
     /// return the unique key [`Key`], associated with it.
+    ///
+    /// The operation completes with [`InvalidInput`] if `extra` was created
+    /// for another driver type.
+    ///
+    /// [`InvalidInput`]: io::ErrorKind::InvalidInput
     pub fn push_with_extra<T: sys::OpCode + 'static>(
         &mut self,
         op: T,
         extra: Extra,
     ) -> PushEntry<Key<T>, BufResult<usize, T>> {
-        let key = Key::new(op, extra, self.driver_type());
+        let driver_type = self.driver_type();
+        if extra.driver_type() != driver_type {
+            let err = io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "`Extra` was created for another driver type",
+            );
+            return PushEntry::Ready(BufResult(Err(err), op));
+        }
+        let key = Key::new(op, extra, driver_type);
         match self.driver.push(key.clone().erase()) {
             Poll::Pending => PushEntry::Pending(key),
             Poll::Ready(res) => {
@@ -726,7 +739,8 @@ impl ProactorBuilder {
     /// Allows io-uring driver to know if any cqe's are available when try to
     /// push an sqe to the submission queue.
     ///
-    /// This should be enabled with [`coop_taskrun`](Self::coop_taskrun)
+    /// Use this with [`coop_taskrun`](Self::coop_taskrun). The driver enables
+    /// it automatically when [`defer_taskrun`](Self::defer_taskrun) is active.
     ///
     /// # Notes
     ///
@@ -742,7 +756,9 @@ impl ProactorBuilder {
     ///
     /// This is only applied when [`single_issuer`](Self::single_issuer) is
     /// enabled. The kernel requires `IORING_SETUP_SINGLE_ISSUER` for
-    /// `IORING_SETUP_DEFER_TASKRUN`.
+    /// `IORING_SETUP_DEFER_TASKRUN`. The driver also enables
+    /// [`taskrun_flag`](Self::taskrun_flag) so nonblocking polls can process
+    /// deferred completions.
     ///
     /// # Notes
     ///

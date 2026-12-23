@@ -168,6 +168,34 @@ fn register_multiple() {
     // Don't async close because the reading operations may have not completed.
 }
 
+#[cfg(io_uring)]
+#[test]
+fn poll_full_submission_queue() {
+    const CAPACITY: u32 = 8;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = (|| {
+            let mut driver = Proactor::builder()
+                .capacity(CAPACITY)
+                .driver_type(compio_driver::DriverType::IoUring)
+                .build()?;
+            let fd = SharedFd::new(std::fs::File::open("/dev/null")?);
+
+            let _keys = (0..CAPACITY * 3)
+                .map(|_| driver.push(Write::new(fd.clone(), "114514")))
+                .collect::<Vec<_>>();
+
+            driver.poll(None)
+        })();
+        tx.send(result).unwrap();
+    });
+
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("poll blocked with a full submission queue")
+        .unwrap();
+}
+
 #[test]
 #[cfg(unix)]
 fn cancel_token() {
@@ -191,6 +219,7 @@ fn cancel_token() {
     let token2 = token.clone();
     let token3 = token.clone();
 
+    assert!(token.is_alive());
     assert!(driver.cancel_token(token));
     assert!(!driver.cancel_token(token2));
 
@@ -203,6 +232,7 @@ fn cancel_token() {
     };
 
     assert!(res.0.is_err());
+    assert!(!token3.is_alive());
     assert!(!driver.cancel_token(token3));
 }
 
@@ -343,6 +373,39 @@ fn recv_multi() {
     push_and_wait(&mut driver, op).unwrap();
 }
 
+#[cfg(polling)]
+#[test]
+fn polling_multishot_datagrams() {
+    use std::net::UdpSocket;
+
+    use compio_driver::{
+        DriverType,
+        op::{RecvFromMulti, RecvMsgMulti},
+    };
+
+    let mut driver = Proactor::builder()
+        .driver_type(DriverType::Poll)
+        .build()
+        .unwrap();
+    let pool = driver.buffer_pool().unwrap();
+    let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    tx.connect(rx.local_addr().unwrap()).unwrap();
+    rx.set_nonblocking(true).unwrap();
+    let rx = SharedFd::new(rx);
+    driver.attach(rx.as_raw_fd()).unwrap();
+
+    tx.send(b"first").unwrap();
+    let op = RecvFromMulti::new(rx.clone(), &pool, RecvFlags::empty()).unwrap();
+    let (_, op) = push_and_wait(&mut driver, op).unwrap();
+    assert_eq!(op.take_buffer().unwrap().data(), b"first");
+
+    tx.send(b"second").unwrap();
+    let op = RecvMsgMulti::new(rx, &pool, 64, RecvFlags::empty()).unwrap();
+    let (_, op) = push_and_wait(&mut driver, op).unwrap();
+    assert_eq!(op.take_buffer().unwrap().data(), b"second");
+}
+
 #[cfg(unix)]
 #[test]
 fn accept_multi() {
@@ -430,4 +493,43 @@ fn drop_with_inflight_ops() {
     }
 
     drop(driver);
+}
+
+/// A multishot op stays registered across completions, so the completion queue
+/// can hold several CQEs with the same key when the Proactor is dropped.
+/// Dropping the driver must still release the op once, no matter how many of
+/// those CQEs are queued.
+#[cfg(io_uring)]
+#[test]
+fn drop_with_pending_multishot_cqes() {
+    let mut driver = Proactor::new().unwrap();
+    if driver.driver_type().is_polling() {
+        return; // the polling driver has no completion queue
+    }
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    // Connect before submitting, so both accepts succeed inside the submit
+    // below instead of waiting on the kernel to notice the connections.
+    let _clients = [
+        TcpStream::connect(addr).unwrap(),
+        TcpStream::connect(addr).unwrap(),
+    ];
+    let server = SharedFd::new(socket2::Socket::from(server));
+
+    let PushEntry::Pending(_key) = driver.push(AcceptMulti::new(server.clone())) else {
+        panic!("a multishot accept is never ready on push")
+    };
+    // Submit without reaping. Both accepts post a CQE carrying `more`, and
+    // nothing consumes them.
+    driver.flush();
+
+    drop(driver);
+
+    // `_key` still holds the op, so the driver released its own reference and
+    // only that one.
+    assert!(
+        server.try_unwrap().is_err(),
+        "the driver released a multishot key more than once"
+    );
 }

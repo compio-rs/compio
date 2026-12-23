@@ -3,12 +3,11 @@ use std::{
     num::NonZeroU16,
     ptr::{NonNull, null_mut},
     slice,
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicU16, Ordering},
 };
 
 use io_uring::types::BufRingEntry;
 use rustix::mm::{MapFlags, ProtFlags, mmap_anonymous, munmap};
-use synchrony::unsync::atomic::AtomicU16;
 
 use crate::{
     assert_not_impl,
@@ -57,16 +56,20 @@ impl BufControl {
             .expect("mmap failed")
             .cast::<BufRingEntry>();
 
-        let mut this = Self { ptr, len, size };
-
-        unsafe {
+        if let Err(e) = unsafe {
             driver.inner().submitter().register_buf_ring_with_flags(
                 ptr.addr().get() as u64,
                 len.get(),
                 Self::BUF_GROUP,
                 flags,
             )
-        }?;
+        } {
+            // SAFETY: The map was not registered.
+            let _ = unsafe { munmap(ptr.cast().as_ptr(), size) };
+            return Err(e);
+        }
+
+        let mut this = Self { ptr, len, size };
 
         for (id, buf) in bufs.iter().enumerate() {
             let ptr = buf.expect("Cannot initialize with null bufs");
@@ -120,15 +123,16 @@ impl BufControl {
     }
 
     fn as_slice_mut(&mut self) -> &mut [BufRingEntry] {
-        // SAFETY: the pointer is valid and content is zero-init guaranteed by mmap,
-        // which is valid memory representation of BufRingEntry
+        // SAFETY: the pointer is valid and content is zero-init guaranteed by
+        // mmap, which is valid memory representation of BufRingEntry
         unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr().cast(), self.len.get() as _) }
     }
 
     fn tail(&self) -> &AtomicU16 {
-        // SAFETY: Entries are initialized and aligned, and ptr is page-aligned
-        // guaranteed by anonymous mmap
-        unsafe { &*BufRingEntry::tail(self.ptr.as_ptr()).cast() }
+        // SAFETY: `ptr` is the page-aligned base of the ring, mapped until
+        // `release`, so the tail field is valid and 2-byte aligned. It is only
+        // accessed through this atomic: entry setters never touch `resv`.
+        unsafe { AtomicU16::from_ptr(BufRingEntry::tail(self.ptr.as_ptr()).cast_mut()) }
     }
 
     /// Add a buffer to the ring.

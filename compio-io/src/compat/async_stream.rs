@@ -350,8 +350,8 @@ impl<S: AsyncRead + Unpin + 'static> futures_util::AsyncBufRead for AsyncReadStr
             poll_future_would_block!(
                 cx,
                 this.read_buf_waker,
-                // SAFETY: The buffer won't be accessed after the future is ready, and the future
-                // won't live longer than the stream.
+                // SAFETY: The buffer won't be accessed after the future is
+                // ready, and the future won't live longer than the stream.
                 io::BufRead::fill_buf(this.inner.get_mut()).map(|s| unsafe { extend_lifetime(s) }),
                 self.as_mut().poll_read_impl()
             )
@@ -469,8 +469,8 @@ impl<S: AsyncWrite + Unpin + 'static> futures_util::AsyncWrite for AsyncWriteStr
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         replace_waker(self.as_mut().project().close_waker, cx.waker());
-        // Avoid shutdown on flush because the inner buffer might be passed to the
-        // driver.
+        // Avoid shutdown on flush because the inner buffer might be passed to
+        // the driver.
         if self.write_future.is_some() || self.inner.has_pending_write() {
             debug_assert!(self.shutdown_future.is_none());
             ready!(self.as_mut().poll_flush_impl())?;

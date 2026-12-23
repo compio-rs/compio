@@ -55,12 +55,6 @@ struct Item {
     is_hot: bool,
 }
 
-#[derive(Debug)]
-pub struct Iter<'a> {
-    queue: &'a TaskQueue,
-    curr: Option<TaskId>,
-}
-
 type QueueMarker = bool;
 const HOT: QueueMarker = true;
 const COLD: QueueMarker = false;
@@ -82,27 +76,26 @@ impl TaskQueue {
 
         trace!("Clearing");
 
-        unsafe {
-            self.with_inner(|inner| {
-                if inner.map.is_empty() {
-                    trace!("Map empty, return");
-                    return;
-                }
+        loop {
+            let tasks: Vec<Task> = unsafe {
+                self.with_inner(|inner| {
+                    inner.hot = List::default();
+                    inner.cold = List::default();
+                    inner.map.drain().filter_map(|(_, i)| i.task).collect()
+                })
+            };
 
-                inner.hot.head = None;
-                inner.hot.tail = None;
-                inner.cold.head = None;
-                inner.cold.tail = None;
+            if tasks.is_empty() {
+                trace!("Map empty, return");
+                return;
+            }
 
-                for task in inner.map.drain().filter_map(|(_, i)| i.task) {
-                    trace!(?task, "Dropping task");
+            for task in tasks {
+                trace!(?task, "Dropping task");
 
-                    task.drop();
-                    task.wait_for_scheduling();
-                }
-
-                debug_assert!(inner.map.is_empty());
-            })
+                unsafe { task.drop() };
+                task.wait_for_scheduling();
+            }
         }
     }
 
@@ -165,26 +158,8 @@ impl TaskQueue {
         unsafe { self.with_inner(|inner| inner.make_cold(key)) }
     }
 
-    pub fn next_hot(&self, key: TaskId) -> Option<TaskId> {
-        unsafe {
-            self.with_inner(|inner| {
-                inner.map.get(key).and_then(|item| {
-                    debug_assert!(item.is_hot);
-                    item.next
-                })
-            })
-        }
-    }
-
     pub fn hot_head(&self) -> Option<TaskId> {
         unsafe { self.with_inner(|inner| inner.hot.head) }
-    }
-
-    pub fn iter_hot(&self) -> Iter<'_> {
-        Iter {
-            queue: self,
-            curr: self.hot_head(),
-        }
     }
 
     pub fn remove(&self, key: TaskId) -> Option<Task> {
@@ -295,15 +270,5 @@ impl Inner {
 
         self.unlink::<HOT>(key);
         self.link_tail::<COLD>(key);
-    }
-}
-
-impl<'a> Iterator for Iter<'a> {
-    type Item = TaskId;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let curr = self.curr?;
-        self.curr = self.queue.next_hot(curr);
-        Some(curr)
     }
 }

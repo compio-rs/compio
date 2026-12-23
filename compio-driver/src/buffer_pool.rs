@@ -142,7 +142,17 @@ impl BufferPoolRoot {
         let bufs = (0..num_of_bufs.next_power_of_two())
             .map(|_| Some((alloc.allocate)(size)))
             .collect::<Vec<_>>();
-        let ctrl = unsafe { BufControl::new(driver, &bufs, size, flags) }?;
+        let ctrl = match unsafe { BufControl::new(driver, &bufs, size, flags) } {
+            Ok(ctrl) => ctrl,
+            Err(e) => {
+                for buf in bufs.into_iter().flatten() {
+                    // SAFETY: The control block was not created, so nothing
+                    // else refers to the buffers.
+                    unsafe { (alloc.deallocate)(buf, size) };
+                }
+                return Err(e);
+            }
+        };
 
         Ok(Self {
             shared: Shared {
@@ -422,8 +432,8 @@ impl SetLen for BufferRef {
 impl IoBufMut for BufferRef {
     fn as_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
         // SAFETY: Cap is initialized as the buffer length, and setting it is
-        // is capped at full_cap, so it will never exceed buffer length. Pointer is
-        // not deallocated.
+        // is capped at full_cap, so it will never exceed buffer length. Pointer
+        // is not deallocated.
         unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.cap as usize) }
     }
 }

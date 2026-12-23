@@ -99,14 +99,18 @@ impl Driver {
         }
         if builder.single_issuer {
             io_uring_builder.setup_single_issuer();
-            if builder.defer_taskrun {
-                io_uring_builder.setup_defer_taskrun();
-            }
+        }
+        let defer_taskrun = builder.single_issuer && builder.defer_taskrun;
+        if defer_taskrun {
+            io_uring_builder.setup_defer_taskrun();
         }
         if builder.coop_taskrun {
             io_uring_builder.setup_coop_taskrun();
         }
-        if builder.taskrun_flag {
+        // A notified poll requests zero completions. The submitter needs
+        // SQ_TASKRUN to set GETEVENTS and run deferred completions in that
+        // case.
+        if builder.taskrun_flag || defer_taskrun {
             io_uring_builder.setup_taskrun_flag();
         }
         if let Some(cqsize) = builder.cqsize {
@@ -185,8 +189,8 @@ impl Driver {
     fn submit_auto(&mut self, timeout: Option<Duration>, need_wait: bool) -> io::Result<()> {
         instrument!(compio_log::Level::TRACE, "submit_auto", ?timeout);
 
-        // when taskrun is true, there are completed cqes wait to handle, no need to
-        // block the submit
+        // when taskrun is true, there are completed cqes wait to handle, no
+        // need to block the submit
         let want_sqe = if !need_wait || self.inner.submission().taskrun() {
             0
         } else {
@@ -194,8 +198,8 @@ impl Driver {
         };
 
         // Only a wait that can actually sleep is charged as iowait; a zero
-        // timeout (the drain calls from `push_raw`/`flush`) returns immediately,
-        // so it keeps the plain combined path.
+        // timeout (the drain calls from `push_raw`/`flush`) returns
+        // immediately, so it keeps the plain combined path.
         //
         // On the sleeping path, opt out of iowait accounting (see
         // `DriverFlags::NO_IOWAIT`) by carrying NO_IOWAIT on the same
@@ -245,7 +249,8 @@ impl Driver {
         want_sqe: usize,
         timeout: Option<Duration>,
     ) -> io::Result<usize> {
-        // Publish the SQ tail and read how many staged SQEs to submit this call.
+        // Publish the SQ tail and read how many staged SQEs to submit this
+        // call.
         let to_submit = self.inner.submission().len() as u32;
         let submitter = self.inner.submitter();
         if let Some(duration) = timeout {
@@ -368,12 +373,15 @@ impl Driver {
                             ) => {}
                         Err(e) => return Err(e),
                     }
-                    // If the CQEs are consumed here, we should make the driver aware of it. We
-                    // should not mask `awake` here, otherwise the driver may wait for the next
-                    // event indefinitely.
+                    // If the CQEs are consumed here, we should make the driver
+                    // aware of it. We should not mask `awake` here, otherwise
+                    // the driver may wait for the next event indefinitely.
                     //
-                    // Anyway it is not a hot path, so we can afford an extra `write` syscall here.
-                    self.poll_entries();
+                    // Anyway it is not a hot path, so we can afford an extra
+                    // `write` syscall here.
+                    if self.poll_entries() {
+                        self.notifier.waker().wake();
+                    }
                 }
             }
         }
@@ -420,7 +428,8 @@ impl Driver {
     fn push_blocking(&mut self, key: ErasedKey) {
         let waker = self.waker();
         let completed = self.completed_tx.clone();
-        // SAFETY: we're submitting into the driver, so it's safe to freeze here.
+        // SAFETY: we're submitting into the driver, so it's safe to freeze
+        // here.
         let mut key = unsafe { key.freeze() };
         let mut closure = move || {
             let res = catch_unwind_io(AssertUnwindSafe(|| key.as_mut().carrier.call_blocking()));
@@ -435,7 +444,8 @@ impl Driver {
 
     pub fn flush(&mut self) -> bool {
         let succeed = self.submit_auto(Some(Duration::ZERO), false).is_ok();
-        // If submission failed, return true to let the driver wake up immediately.
+        // If submission failed, return true to let the driver wake up
+        // immediately.
         !succeed | self.notifier.reset()
     }
 
@@ -491,21 +501,8 @@ impl AsRawFd for Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        // Drain completed CQEs first to avoid double-free.
-        let mut cqueue = self.inner.completion();
-        cqueue.sync();
-        for entry in cqueue {
-            match entry.user_data() {
-                Self::CANCEL | Self::NOTIFY => {}
-                key => {
-                    self.in_flight.remove(&(key as usize));
-                    drop(unsafe { ErasedKey::from_raw(key as _) });
-                }
-            }
-        }
-
-        // Close the io_uring ring *before* freeing the remaining in-flight
-        // keys. Closing the ring fd makes the kernel wait for in-flight ops to
+        // Close the io_uring ring *before* freeing the in-flight keys.
+        // Closing the ring fd makes the kernel wait for in-flight ops to
         // finish or be cancelled, so it will no longer read from or write to
         // the buffers owned by those keys. Without this, the kernel could
         // touch a freed (and potentially recycled) heap allocation, which
@@ -514,7 +511,10 @@ impl Drop for Driver {
         // `corrupted double-linked list` during thread shutdown.
         unsafe { ManuallyDrop::drop(&mut self.inner) };
 
-        // Free remaining in-flight keys. Safe now that the kernel is done.
+        // `in_flight` holds one reference per submitted op: `push_raw_with_key`
+        // leaks it, and `poll_entries` takes it back when it hands the op to
+        // its future. Whatever is left here is ours to free, and the kernel is
+        // done with it.
         for user_data in self.in_flight.drain() {
             drop(unsafe { ErasedKey::from_raw(user_data) });
         }

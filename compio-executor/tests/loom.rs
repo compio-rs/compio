@@ -1,13 +1,12 @@
 #![cfg(loom)]
 
 use std::{
-    future::{Future, ready},
+    future::{Future, poll_fn, ready},
     pin::Pin,
     task::{Context, Poll, Waker},
 };
 
 use compio_executor::Executor;
-use compio_log::info;
 use loom::thread;
 
 fn block_on<F: Future + 'static>(exe: &Executor, f: F) -> F::Output {
@@ -97,6 +96,45 @@ fn test_concurrent_cancel_and_run() {
 }
 
 #[test]
+fn concurrent_detach_drops_result_before_last_waker() {
+    use std::{cell::Cell, rc::Rc};
+
+    use loom::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Output(Arc<AtomicUsize>);
+
+    impl Drop for Output {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    loom::model(|| {
+        let exe = Executor::new();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let count = drops.clone();
+        let waker = Rc::new(Cell::new(None));
+        let saved = waker.clone();
+        let handle = exe.spawn(poll_fn(move |cx| {
+            saved.set(Some(cx.waker().clone()));
+            Poll::Ready(Output(count.clone()))
+        }));
+
+        let detach = thread::spawn(move || handle.detach());
+        exe.tick();
+        detach.join().unwrap();
+
+        let last = waker.take().unwrap();
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        drop(last);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    });
+}
+
+#[test]
 fn test_cross_thread_wake() {
     loom::model(|| {
         let exe = Executor::new();
@@ -116,7 +154,6 @@ fn test_cross_thread_wake() {
 fn test_no_lost_cross_thread_wake() {
     use std::{
         cell::{Cell, RefCell},
-        future::poll_fn,
         rc::Rc,
     };
 
@@ -174,28 +211,71 @@ fn test_no_lost_cross_thread_wake() {
 }
 
 #[test]
-fn test_join_while_complete() {
+fn test_clear_while_replacing_join_waker() {
+    use std::{cell::Cell, rc::Rc, sync::Arc, task::Wake};
+
+    struct Waiter(Waker);
+
+    impl Wake for Waiter {
+        fn wake(self: Arc<Self>) {
+            self.0.wake_by_ref();
+        }
+    }
+
     loom::model(|| {
         let exe = Executor::new();
+        let task_waker = Rc::new(Cell::new(None));
+        let mut handle = exe.spawn({
+            let task_waker = task_waker.clone();
+            poll_fn(move |cx| {
+                task_waker.set(Some(cx.waker().clone()));
+                Poll::<()>::Pending
+            })
+        });
+        exe.tick();
 
-        let handle = exe.spawn(ready(0));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut handle).poll(&mut cx).is_pending());
 
-        let thread1 = thread::spawn(move || {
-            let cx = &mut Context::from_waker(Waker::noop());
-            let mut f = std::pin::pin!(handle);
-            loop {
-                info!("Poll from thread 1");
-                if let Poll::Ready(res) = f.as_mut().poll(cx) {
-                    return res;
-                }
-                thread::yield_now();
-            }
+        // The replacement points back to the task. Waiting for the final
+        // task reference to drop it would leave both alive forever.
+        let waiter = Arc::new(Waiter(task_waker.take().unwrap()));
+        let weak = Arc::downgrade(&waiter);
+        let joiner = thread::spawn(move || {
+            let waker = Waker::from(waiter);
+            let _ = Pin::new(&mut handle).poll(&mut Context::from_waker(&waker));
+            handle
         });
 
-        while exe.tick() {
-            thread::yield_now();
-        }
-
-        let _ = thread1.join().unwrap();
+        exe.clear();
+        drop(joiner.join().unwrap());
+        assert!(weak.upgrade().is_none(), "task retained its join waker");
     });
+}
+
+#[test]
+fn test_join_while_complete() {
+    for repoll in [false, true] {
+        loom::model(move || {
+            let exe = Executor::new();
+            let mut handle = exe.spawn(ready(42));
+
+            let joiner = thread::spawn(move || {
+                let mut repoll = repoll;
+                // Wait for a real wake after Pending. One extra wake exercises
+                // registration with the same waker already in the slot.
+                loom::future::block_on(poll_fn(|cx| {
+                    let res = Pin::new(&mut handle).poll(cx);
+                    if repoll && res.is_pending() {
+                        repoll = false;
+                        cx.waker().wake_by_ref();
+                    }
+                    res
+                }))
+            });
+
+            exe.tick();
+            assert_eq!(joiner.join().unwrap().unwrap(), 42);
+        });
+    }
 }

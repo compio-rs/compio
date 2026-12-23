@@ -24,12 +24,14 @@ use crate::{Carry, DriverType, Extra, OpCode, PushEntry, control::Carrier};
 pub(crate) struct RawOp<M: ?Sized> {
     // Platform-specific extra data.
     //
-    // - On Windows, it holds the `OVERLAPPED` buffer and a pointer to the driver.
+    // - On Windows, it holds the `OVERLAPPED` buffer and a pointer to the
+    //   driver.
     // - On Linux with `io_uring`, it holds the flags returned by kernel.
     // - On other platforms, it stores tracker for multi-fd `OpCode`s.
     //
-    // Extra MUST be the first field to guarantee the layout for casting on windows. An invariant
-    // on IOCP driver is that `RawOp` pointer is the same as `OVERLAPPED` pointer.
+    // Extra MUST be the first field to guarantee the layout for casting on
+    // windows. An invariant on IOCP driver is that `RawOp` pointer is the same
+    // as `OVERLAPPED` pointer.
     extra: Extra,
     // The cancelled flag indicates the op has been cancelled.
     cancelled: bool,
@@ -155,7 +157,8 @@ impl<T: OpCode> Key<T> {
     /// Panics if the result is not ready or the `Key` is not unique (multiple
     /// references or borrowed).
     pub(crate) fn take_result(self) -> BufResult<usize, T> {
-        // SAFETY: `Key` invariant guarantees that `T` is the actual concrete type.
+        // SAFETY: `Key` invariant guarantees that `T` is the actual concrete
+        // type.
         unsafe { self.erased.take_result::<T>() }
     }
 }
@@ -218,8 +221,8 @@ impl ErasedKey {
         let mut inner = ThinCell::new(raw_op);
         // SAFETY:
         // - ThinCell is just created, there will be no shared owner or borrower
-        // - Carrier is being pinned by ThinCell, it will have a stable address until
-        //   move out
+        // - Carrier is being pinned by ThinCell, it will have a stable address
+        //   until move out
         unsafe { inner.borrow_unchecked().carrier.init() };
         Self {
             inner: unsafe { inner.unsize(|p| p as *const Inner<RawOp<dyn Carry>>) },
@@ -378,6 +381,10 @@ impl Debug for ErasedKey {
 }
 
 impl WeakKey {
+    pub(crate) fn is_alive(&self) -> bool {
+        self.inner.strong_count() != 0
+    }
+
     pub(crate) fn upgrade(&self) -> Option<ErasedKey> {
         Some(ErasedKey {
             inner: self.inner.upgrade()?,

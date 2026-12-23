@@ -51,6 +51,7 @@ enum StateInner<Io, B> {
     Configuring(Option<Io>, Option<Buffer<B>>),
     Idle(Option<(Io, Buffer<B>)>),
     Reading(PinBoxFuture<(Io, ReadResult<B>)>),
+    Failed,
 }
 
 impl<R, W, C, F, In, Out, B> Stream for Framed<R, W, C, F, In, Out, B>
@@ -78,7 +79,14 @@ where
 
                     // First try decode from the buffer
                     let inner = buf.inner();
-                    if let Some(frame) = this.framer.extract(inner)? {
+                    let frame = match this.framer.extract(inner) {
+                        Ok(frame) => frame,
+                        Err(err) => {
+                            this.read_state.inner = StateInner::Failed;
+                            return Poll::Ready(Some(Err(err.into())));
+                        }
+                    };
+                    if let Some(frame) = frame {
                         let (begin, end) = (inner.begin(), inner.end());
                         let slice = frame.slice(buf.take_inner()).flatten(); // focus on only the payload
                         let decoded = this.codec.decode(&slice);
@@ -119,6 +127,7 @@ where
                         this.read_state.eof = true;
                     }
                 }
+                StateInner::Failed => return Poll::Ready(None),
             };
         }
     }

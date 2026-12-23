@@ -83,19 +83,26 @@ pub struct AncillaryIter<'a> {
 impl<'a> AncillaryIter<'a> {
     /// Create [`AncillaryIter`] with the given buffer.
     ///
+    /// A buffer too short to hold a control message header yields nothing:
+    /// `recvmsg` returns an empty control buffer when no control message was
+    /// delivered.
+    ///
     /// # Panics
     ///
-    /// This function will panic if the buffer is too short or not properly
-    /// aligned.
+    /// This function will panic if the buffer is not properly aligned.
     ///
     /// # Safety
     ///
     /// The buffer should contain valid control messages.
     pub unsafe fn new(buffer: &'a [u8]) -> Self {
-        Self {
-            inner: sys::CMsgIter::new(buffer.as_ptr(), buffer.len()),
-            buffer,
-        }
+        #[allow(clippy::unnecessary_cast)]
+        let header_space = unsafe { sys::CMSG_SPACE(0) } as usize;
+        let inner = if buffer.len() < header_space {
+            sys::CMsgIter::empty()
+        } else {
+            sys::CMsgIter::new(buffer.as_ptr(), buffer.len())
+        };
+        Self { inner, buffer }
     }
 }
 
@@ -140,19 +147,24 @@ impl<'a, B: IoBufMut + ?Sized> AncillaryBuilder<'a, B> {
         ty: i32,
         value: &T,
     ) -> Result<(), CodecError> {
-        if !self.inner.is_space_enough(T::SIZE) {
+        let space = sys::space(T::SIZE).ok_or(CodecError::BufferTooSmall)?;
+        if !self.inner.is_space_enough(space) {
             return Err(CodecError::BufferTooSmall);
         }
 
-        // SAFETY: method `new` guarantees the buffer is zeroed and properly aligned,
-        // and we have checked the space.
-        let mut cmsg = unsafe { self.inner.current_mut(self.buffer.buf_mut_ptr().cast()) }
-            .expect("sufficient space");
+        // SAFETY: method `new` guarantees the buffer is zeroed and properly
+        // aligned, and we have checked the space.
+        let mut cmsg = unsafe {
+            self.inner
+                .current_mut::<T>(self.buffer.buf_mut_ptr().cast())
+        }
+        .expect("sufficient space");
         cmsg.set_level(level);
         cmsg.set_ty(ty);
-        unsafe {
-            self.buffer.advance(cmsg.encode_data(value)?);
-        }
+        cmsg.encode_data(value)?;
+        // SAFETY: The entire message, including padding, fits and is
+        // initialized.
+        unsafe { self.buffer.advance(space) };
 
         unsafe { self.inner.next(self.buffer.buf_mut_ptr().cast()) };
 
@@ -237,12 +249,13 @@ impl<const N: usize> DerefMut for AncillaryBuf<N> {
 /// This is the platform-appropriate equivalent of `CMSG_SPACE(T::SIZE)` on
 /// Unix or `WSA_CMSG_SPACE(T::SIZE)` on Windows, and can be used as a const
 /// generic argument for [`AncillaryBuf`].
+///
+/// # Panics
+///
+/// Panics if the padded message exceeds the platform's control message size
+/// limit.
 pub const fn ancillary_space<T: AncillaryData>() -> usize {
-    // SAFETY: CMSG_SPACE is always safe
-    #[allow(clippy::unnecessary_cast)]
-    unsafe {
-        sys::CMSG_SPACE(T::SIZE as _) as usize
-    }
+    sys::space(T::SIZE).expect("ancillary message too large")
 }
 
 /// Error that can occur when encoding or decoding ancillary data.

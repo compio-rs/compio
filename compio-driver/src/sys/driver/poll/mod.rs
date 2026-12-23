@@ -348,10 +348,10 @@ impl Driver {
                         Poll::Pending
                     }
                     // FreeBSD:
-                    //   * EOPNOTSUPP: It's on a filesystem without AIO support. Just fallback to
-                    //     blocking IO.
-                    //   * EAGAIN: The process-wide queue is full. No safe way to remove the (maybe)
-                    //     dead entries.
+                    //   * EOPNOTSUPP: It's on a filesystem without AIO support.
+                    //     Just fallback to blocking IO.
+                    //   * EAGAIN: The process-wide queue is full. No safe way
+                    //     to remove the (maybe) dead entries.
                     // Solarish:
                     //   * EAGAIN: Allocation failed.
                     Err(e)
@@ -372,7 +372,8 @@ impl Driver {
     fn push_blocking(&mut self, key: ErasedKey) {
         let waker = self.waker();
         let completed = self.completed_tx.clone();
-        // SAFETY: we're submitting into the driver, so it's safe to freeze here.
+        // SAFETY: we're submitting into the driver, so it's safe to freeze
+        // here.
         let mut key = unsafe { key.freeze() };
 
         let mut closure = move || {
@@ -450,8 +451,8 @@ impl Driver {
         if !need_wait || has_completed {
             timeout = Some(Duration::ZERO);
         }
-        // We need to poll the poller first to make sure it handles the internal notify
-        // event (if any).
+        // We need to poll the poller first to make sure it handles the internal
+        // notify event (if any).
         self.events.clear();
         self.notify.poll.wait(&mut self.events, timeout)?;
         self.notify.set_awake();
@@ -474,8 +475,8 @@ impl Driver {
                 let op_type = op.carrier.op_type();
                 match op_type {
                     None => {
-                        // On epoll, multiple event may be received even if it is registered as
-                        // one-shot. It is safe to ignore it.
+                        // On epoll, multiple event may be received even if it
+                        // is registered as one-shot. It is safe to ignore it.
                         trace!("op {} is completed", event.key);
                     }
                     Some(OpType::Fd(_)) => {
@@ -491,10 +492,11 @@ impl Driver {
                         drop(op);
                         let err = unsafe { libc::aio_error(aiocbp.as_ptr()) };
                         let res = match err {
-                            // If the user_data is reused but the previously registered event still
-                            // emits (for example, HUP in epoll; however it is impossible now
-                            // because we only use AIO on FreeBSD), we'd better ignore the current
-                            // one and wait for the real event.
+                            // If the user_data is reused but the previously
+                            // registered event still emits (for example, HUP in
+                            // epoll; however it is impossible now because we
+                            // only use AIO on FreeBSD), we'd better ignore the
+                            // current one and wait for the real event.
                             libc::EINPROGRESS => {
                                 trace!("op {} is not completed", key.as_raw());
                                 continue;

@@ -51,6 +51,23 @@ impl Extra {
     pub(crate) fn new(driver: &Driver) -> Self {
         driver.default_extra().into()
     }
+
+    /// The type of the driver this was created for.
+    pub(crate) fn driver_type(&self) -> DriverType {
+        cfg_select! {
+            windows => DriverType::IOCP,
+            fusion => {
+                if self.is_iour() {
+                    DriverType::IoUring
+                } else {
+                    DriverType::Poll
+                }
+            }
+            io_uring => DriverType::IoUring,
+            polling => DriverType::Poll,
+            stub => crate::sys::pal::stub_unimpl(),
+        }
+    }
 }
 
 impl Extra {
@@ -199,4 +216,4 @@ macro_rules! iour_only {
 
 use iour_only;
 
-use crate::Driver;
+use crate::{Driver, DriverType};

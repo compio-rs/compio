@@ -48,8 +48,9 @@ impl Buffer<Vec<u8>> {
             let remaining = buf_len - pos;
             buf.copy_within(pos..buf_len, 0);
 
-            // SAFETY: We're setting the length to the amount of data we just moved.
-            // The data from 0..remaining is initialized (just moved from read_pos..buf_len)
+            // SAFETY: We're setting the length to the amount of data we just
+            // moved. The data from 0..remaining is initialized (just moved from
+            // read_pos..buf_len)
             unsafe {
                 buf.set_len(remaining);
             }
@@ -233,10 +234,17 @@ impl<B: IoBufMut> Buffer<B> {
 
 impl<B: IoBuf> Debug for Buffer<B> {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt.debug_struct("Buffer")
-            .field("capacity", &"...") // `buf_capacity()` requires `&mut self`
-            .field("init", &self.buf().buf_len())
-            .field("progress", &self.inner().begin())
-            .finish()
+        match &self.0 {
+            Some(inner) => fmt
+                .debug_struct("Buffer")
+                .field("capacity", &"...") // `buf_capacity()` requires `&mut self`
+                .field("init", &inner.as_inner().buf_len())
+                .field("progress", &inner.begin())
+                .finish(),
+            None => fmt
+                .debug_struct("Buffer")
+                .field("state", &"in flight")
+                .finish(),
+        }
     }
 }

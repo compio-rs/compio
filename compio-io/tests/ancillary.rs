@@ -1,7 +1,42 @@
 use std::mem::MaybeUninit;
 
 use compio_buf::{IoBuf, IoBufMut, SetLen};
-use compio_io::ancillary::{AncillaryBuf, AncillaryBuilder, AncillaryIter};
+use compio_io::ancillary::{
+    AncillaryBuf, AncillaryBuilder, AncillaryData, AncillaryIter, CodecError, ancillary_space,
+};
+
+#[test]
+fn oversized_payload() {
+    struct Oversized<const N: usize>;
+
+    impl<const N: usize> AncillaryData for Oversized<N> {
+        const SIZE: usize = N;
+
+        fn encode(&self, _: &mut [MaybeUninit<u8>]) -> Result<(), CodecError> {
+            panic!("oversized payload reached the encoder")
+        }
+
+        fn decode(_: &[u8]) -> Result<Self, CodecError> {
+            unreachable!()
+        }
+    }
+
+    fn check<const N: usize>() {
+        assert!(std::panic::catch_unwind(ancillary_space::<Oversized<N>>).is_err());
+        let mut buf = AncillaryBuf::<64>::new();
+        assert!(matches!(
+            buf.builder().push(0, 0, &Oversized::<N>),
+            Err(CodecError::BufferTooSmall)
+        ));
+        assert!(buf.is_empty());
+    }
+
+    // Solaris on SPARC64 aligns a 12-byte header plus payload to 8 bytes.
+    #[cfg(all(target_os = "solaris", target_arch = "sparc64"))]
+    check::<{ u32::MAX as usize - 15 }>();
+    check::<{ u32::MAX as usize - 7 }>();
+    check::<{ usize::MAX }>();
+}
 
 fn build_cmsg<B: IoBufMut + ?Sized>(mut builder: AncillaryBuilder<B>) {
     builder.push(0, 0, &()).unwrap(); // 16 / 12
@@ -97,4 +132,13 @@ fn test_custom_buffer_cmsg() {
 #[should_panic]
 fn invalid_buffer_length() {
     AncillaryBuf::<1>::new().builder();
+}
+
+#[test]
+fn empty_buffer_yields_nothing() {
+    // `recvmsg` returns an empty control buffer when no message was delivered.
+    let buf = AncillaryBuf::<64>::new();
+    assert_eq!(buf.buf_len(), 0);
+    assert!(unsafe { AncillaryIter::new(&buf) }.next().is_none());
+    assert!(unsafe { AncillaryIter::new(&[]) }.next().is_none());
 }

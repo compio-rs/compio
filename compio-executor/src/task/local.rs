@@ -3,7 +3,7 @@ use std::{
     mem::MaybeUninit,
     ptr::NonNull,
     sync::atomic::Ordering::*,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 
 use compio_log::{instrument, trace};
@@ -12,7 +12,7 @@ use crate::{
     PanicResult,
     task::{
         Header,
-        state::{Snapshot, Strong, Weak},
+        state::{Snapshot, Weak},
     },
 };
 
@@ -40,8 +40,8 @@ impl<'a> Local<'a> {
         instrument!(compio_log::Level::TRACE, "Local::schedule", id = ?self.header().id);
 
         // Load shared pointer atomically - it may be null if cancelled
-        // `Relaxed` is fine here since we're on the same thread as `Executor`, there's
-        // no way to schedule as task while it's being dropped
+        // `Relaxed` is fine here since we're on the same thread as `Executor`,
+        // there's no way to schedule as task while it's being dropped
         let Some(shared) = (unsafe { self.header().shared.load(Relaxed).as_ref() }) else {
             trace!("Executor dropped");
             return;
@@ -54,7 +54,7 @@ impl<'a> Local<'a> {
         // Piggyback any pending cross-thread wakes. The fast-path guard inside
         // avoids touching the sync queue at all when none are pending, which
         // is the common case for single-threaded workloads.
-        shared.drain_sync(queue);
+        shared.drain_sync(|id| queue.make_hot(id));
 
         trace!(id = ?self.header().id, "Scheduling self");
 
@@ -66,14 +66,14 @@ impl<'a> Local<'a> {
     }
 
     pub unsafe fn poll<T>(&self, cx: &mut Context<'_>) -> Poll<Option<PanicResult<T>>> {
-        let state = self.state();
+        let state = self.register(cx.waker());
         trace!(?state);
 
         debug_assert!(state.has_result() || !state.is_completed() || state.is_cancelled());
 
         // The task is completed, take the result
         if state.has_result() {
-            self.header().state.set_has_result::<Strong, false>();
+            self.header().state.detach();
 
             let mut res = MaybeUninit::<PanicResult<T>>::uninit();
             let target = NonNull::from_mut(&mut res).cast();
@@ -87,25 +87,47 @@ impl<'a> Local<'a> {
             return Poll::Ready(None);
         }
 
-        // Task is not completed yet, set up waker
-        if !state.is_completed() {
-            return self.header().waker.with_mut(|waker| {
-                crate::panic_guard!();
-                let waker = unsafe { &mut *waker };
-                if state.has_waker() {
-                    if cx.waker().will_wake(unsafe { waker.assume_init_ref() }) {
-                        return Poll::Pending;
-                    }
-                    unsafe { waker.assume_init_drop() };
-                }
-                waker.write(cx.waker().clone());
-                self.header().state.set_has_waker::<Weak, true>();
+        Poll::Pending
+    }
 
-                Poll::Pending
-            });
+    fn register(&self, waker: &Waker) -> Snapshot {
+        let state = self.state();
+        if state.is_completed() || state.is_cancelled() {
+            return state;
         }
 
-        unreachable!("Task is completed but has no result")
+        let slot = &self.header().waker;
+        if state.has_waker()
+            && slot.with(|ptr| {
+                // SAFETY: The local slot is initialized and `will_wake` cannot
+                // reenter.
+                waker.will_wake(unsafe { (*ptr).assume_init_ref() })
+            })
+        {
+            return state;
+        }
+
+        // Both cloning and dropping a waker can run or clear the executor.
+        // Keep those callbacks outside the slot borrow and recheck after each.
+        crate::panic_guard!();
+        let waker = waker.clone();
+        let state = self.state();
+        if state.is_completed() || state.is_cancelled() {
+            return state;
+        }
+
+        if state.has_waker() {
+            // SAFETY: The initialized slot stays published throughout the swap.
+            let old = slot.with_mut(|ptr| unsafe { ptr.cast::<Waker>().replace(waker) });
+            drop(old);
+            self.state()
+        } else {
+            // SAFETY: The local handle is the only writer and the slot is
+            // empty.
+            slot.with_mut(|ptr| unsafe { ptr.write(MaybeUninit::new(waker)) });
+            self.header().state.set_has_waker::<Weak, true>();
+            state
+        }
     }
 
     fn header(&self) -> &Header {
