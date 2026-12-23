@@ -309,14 +309,23 @@ impl<S: AsFd + 'static> Stream for WebSocketStream<S> {
         let mut this = self.project();
         loop {
             if this.next_item.is_some() {
-                ready!(this.inner.as_mut().poll_flush(cx))?;
-                ready!(futures_util::AsyncWrite::poll_flush(
+                if let Err(err) = ready!(this.inner.as_mut().poll_flush(cx)) {
+                    *this.next_item = None;
+                    break Poll::Ready(Some(Err(err)));
+                }
+                if let Err(err) = ready!(futures_util::AsyncWrite::poll_flush(
                     Pin::new(this.inner.get_mut().get_mut()),
                     cx
-                ))?;
+                )) {
+                    *this.next_item = None;
+                    break Poll::Ready(Some(Err(err.into())));
+                }
                 break Poll::Ready(this.next_item.take().expect("next_item should be Some"));
             } else {
                 let item = ready!(this.inner.as_mut().poll_next(cx));
+                if matches!(item, None | Some(Err(_))) {
+                    break Poll::Ready(item);
+                }
                 *this.next_item = Some(item);
             }
         }
@@ -325,7 +334,7 @@ impl<S: AsFd + 'static> Stream for WebSocketStream<S> {
 
 impl<S: AsFd + 'static> FusedStream for WebSocketStream<S> {
     fn is_terminated(&self) -> bool {
-        self.inner.is_terminated()
+        self.next_item.is_none() && self.inner.is_terminated()
     }
 }
 
