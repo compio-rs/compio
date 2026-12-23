@@ -7,7 +7,7 @@ use std::{
     ops::Deref,
     pin::pin,
     sync::{Arc, atomic::Ordering},
-    task::{Context, Poll, Waker},
+    task::{Poll, Waker},
 };
 
 use compio_buf::{BufResult, bytes::Bytes};
@@ -17,10 +17,7 @@ use compio_net::ToSocketAddrsAsync;
 use compio_net::UdpSocket;
 use compio_runtime::SpawnMeta;
 use flume::{Receiver, Sender, unbounded};
-use futures_util::{
-    StreamExt,
-    future::{self, LocalBoxFuture},
-};
+use futures_util::{StreamExt, future::LocalBoxFuture};
 use quinn_proto::{
     ClientConfig, ConnectError, ConnectionError, ConnectionHandle, DatagramEvent, EndpointConfig,
     EndpointEvent, ServerConfig, Transmit, VarInt,
@@ -29,7 +26,7 @@ use rustc_hash::FxHashMap as HashMap;
 
 use crate::{
     Connecting, ConnectionEvent, Incoming, RecvMeta, Socket,
-    sync::{atomic::AtomicUsize, mutex_blocking::Mutex, shared::Shared},
+    sync::{atomic::AtomicUsize, event::Event, mutex_blocking::Mutex, shared::Shared},
 };
 
 // Beyond this, responses are dropped like lost packets, as quinn does.
@@ -43,7 +40,7 @@ struct EndpointState {
     connections: HashMap<ConnectionHandle, Sender<ConnectionEvent>>,
     close: Option<(VarInt, Bytes)>,
     incoming: VecDeque<quinn_proto::Incoming>,
-    incoming_wakers: VecDeque<Waker>,
+    on_incoming: Event,
     responses: VecDeque<(Vec<u8>, Transmit)>,
     driver_waker: Option<Waker>,
     stats: EndpointStats,
@@ -136,19 +133,6 @@ impl EndpointState {
         self.connections.is_empty()
     }
 
-    fn poll_incoming(&mut self, cx: &mut Context) -> Poll<Option<quinn_proto::Incoming>> {
-        if self.close.is_none() && !self.driver_exited {
-            if let Some(incoming) = self.incoming.pop_front() {
-                Poll::Ready(Some(incoming))
-            } else {
-                self.incoming_wakers.push_back(cx.waker().clone());
-                Poll::Pending
-            }
-        } else {
-            Poll::Ready(None)
-        }
-    }
-
     #[track_caller]
     fn new_connection(
         &mut self,
@@ -214,7 +198,7 @@ impl EndpointInner {
                 connections: HashMap::default(),
                 close: None,
                 incoming: VecDeque::new(),
-                incoming_wakers: VecDeque::new(),
+                on_incoming: Event::new(),
                 responses: VecDeque::new(),
                 driver_waker: None,
                 stats: EndpointStats::default(),
@@ -324,7 +308,7 @@ impl EndpointInner {
                 let mut state = self.0.state.lock();
                 state.driver_exited = true;
                 state.connections.clear();
-                state.incoming_wakers.drain(..).for_each(Waker::wake);
+                state.on_incoming.notify(usize::MAX);
             }
         }
 
@@ -386,8 +370,7 @@ impl EndpointInner {
 
             let mut state = self.state.lock();
             if !state.incoming.is_empty() {
-                let n = state.incoming.len().min(state.incoming_wakers.len());
-                state.incoming_wakers.drain(..n).for_each(Waker::wake);
+                state.on_incoming.notify(usize::MAX);
             }
             if closing(&state) && state.responses.is_empty() && responding.is_empty() {
                 return Poll::Ready(Ok(()));
@@ -591,9 +574,20 @@ impl Endpoint {
     /// converted into an intermediate `Connecting` future which can be used to
     /// e.g. send 0.5-RTT data.
     pub async fn wait_incoming(&self) -> Option<Incoming> {
-        future::poll_fn(|cx| self.inner.state.lock().poll_incoming(cx))
-            .await
-            .map(|incoming| Incoming::new(incoming, self.inner.clone()))
+        let incoming = loop {
+            let listener = {
+                let mut state = self.inner.state.lock();
+                if state.close.is_some() || state.driver_exited {
+                    break None;
+                }
+                if let Some(incoming) = state.incoming.pop_front() {
+                    break Some(incoming);
+                }
+                state.on_incoming.listen()
+            };
+            listener.await;
+        };
+        incoming.map(|incoming| Incoming::new(incoming, self.inner.clone()))
     }
 
     /// Replace the server configuration, affecting new incoming connections
@@ -635,7 +629,7 @@ impl Endpoint {
         for conn in state.connections.values() {
             let _ = conn.send(ConnectionEvent::Close(error_code, reason.clone()));
         }
-        state.incoming_wakers.drain(..).for_each(Waker::wake);
+        state.on_incoming.notify(usize::MAX);
     }
 
     /// Gracefully shutdown the endpoint.
