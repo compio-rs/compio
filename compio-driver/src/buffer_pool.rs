@@ -124,7 +124,13 @@ impl BufferPoolRoot {
                 "Buffer size too large. Should be able to fit into u32.",
             )
         })?;
-        let bufs = (0..num_of_bufs.next_power_of_two())
+        let num_of_bufs = num_of_bufs.checked_next_power_of_two().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Buffer pool size too large. Next power of two must fit into u16.",
+            )
+        })?;
+        let bufs = (0..num_of_bufs)
             .map(|_| Some(alloc.allocate(size)))
             .collect::<Vec<_>>();
         let ctrl = match unsafe { BufControl::new(driver, &bufs, size, flags) } {
@@ -377,10 +383,10 @@ impl BufferRef {
     /// This does nothing if `cap` is greater than underlying buffer's
     /// length or equals 0.
     pub fn set_capacity(&mut self, cap: usize) {
-        if cap == 0 {
+        if cap == 0 || cap > self.full_cap as usize {
             return;
         }
-        self.cap = (cap as u32).min(self.full_cap);
+        self.cap = cap as u32;
         self.len = self.len.min(self.cap);
     }
 }

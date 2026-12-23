@@ -2,7 +2,6 @@ use std::{
     io,
     num::NonZeroU16,
     ptr::{NonNull, null_mut},
-    slice,
     sync::atomic::{AtomicU16, Ordering},
 };
 
@@ -131,12 +130,6 @@ impl BufControl {
         Ok(())
     }
 
-    fn as_slice_mut(&mut self) -> &mut [BufRingEntry] {
-        // SAFETY: the pointer is valid and content is zero-init guaranteed by
-        // mmap, which is valid memory representation of BufRingEntry
-        unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr().cast(), self.len.get() as _) }
-    }
-
     fn tail(&self) -> &AtomicU16 {
         // SAFETY: `ptr` is the page-aligned base of the ring, mapped until
         // `release`, so the tail field is valid and 2-byte aligned. It is only
@@ -156,9 +149,13 @@ impl BufControl {
     ///
     /// [`commit`]: Self::commit
     unsafe fn add_buffer(&mut self, buffer_id: u16, ptr: BufPtr, len: u32, offset: u16) {
-        let idx = (self.tail().load(Ordering::Acquire) + offset) % self.len;
+        let idx = self.tail().load(Ordering::Acquire).wrapping_add(offset) % self.len;
 
-        let entry = &mut self.as_slice_mut()[idx as usize];
+        // SAFETY: `idx < self.len`, and this slot is not yet committed to the
+        // kernel. Indexing via raw pointer avoids creating `&mut
+        // [BufRingEntry]` over entries currently owned by the kernel or
+        // aliasing `tail` in slot 0.
+        let entry = unsafe { &mut *self.ptr.as_ptr().add(idx as usize) };
 
         entry.set_addr(ptr.addr().get() as u64);
         entry.set_len(len as _);
