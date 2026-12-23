@@ -791,40 +791,46 @@ pub fn register_pool(pool: FixedPool) -> io::Result<()> {
     Runtime::with_current(|r| r.register_pool(pool))
 }
 
-/// Take an empty fixed buffer from the current runtime without waiting.
-///
-/// Configure the pool with [`RuntimeBuilder::fixed_pool`] or [`register_pool`].
-/// Returns `Ok(None)` if all buffers are in use. Use [`fixed_buf`] to wait
-/// for one instead.
-///
-/// # Errors
-///
-/// See [`Runtime::try_fixed_buf`] for pool configuration and initialization
-/// errors.
-///
-/// # Panics
-///
-/// Panics if there is no current runtime.
-pub fn try_fixed_buf() -> io::Result<Option<FixedRef>> {
-    Runtime::with_current(Runtime::try_fixed_buf)
+/// Check out a [`FixedRef`] from the current runtime.
+pub trait FixedRefExt: Sized {
+    /// Take an empty fixed buffer without waiting.
+    ///
+    /// Configure the pool with [`RuntimeBuilder::fixed_pool`] or
+    /// [`register_pool`]. Returns `Ok(None)` if all buffers are in use.
+    /// Use [`Self::get`] to wait for one instead.
+    ///
+    /// # Errors
+    ///
+    /// See [`Runtime::try_fixed_buf`] for initialization errors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is no current runtime.
+    fn try_get() -> io::Result<Option<Self>>;
+
+    /// Take an empty fixed buffer, waiting if all buffers are in use.
+    ///
+    /// Dropping the buffer or its last owned view returns the slot to the
+    /// pool. Dropping the pending future cancels the wait.
+    ///
+    /// # Errors
+    ///
+    /// See [`Runtime::fixed_buf`] for initialization and shutdown errors.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is no current runtime.
+    fn get() -> FixedBufFuture;
 }
 
-/// Take an empty fixed buffer from the current runtime, waiting if necessary.
-///
-/// Configure the pool with [`RuntimeBuilder::fixed_pool`] or [`register_pool`],
-/// then use `fixed_buf().await?` for fixed I/O. Dropping a buffer or its last
-/// owned view makes the slot available again. Use [`try_fixed_buf`] to take
-/// a buffer without waiting.
-///
-/// # Errors
-///
-/// See [`Runtime::fixed_buf`] for pool initialization and shutdown errors.
-///
-/// # Panics
-///
-/// Panics if there is no current runtime.
-pub fn fixed_buf() -> FixedBufFuture {
-    Runtime::with_current(Runtime::fixed_buf)
+impl FixedRefExt for FixedRef {
+    fn try_get() -> io::Result<Option<Self>> {
+        Runtime::with_current(Runtime::try_fixed_buf)
+    }
+
+    fn get() -> FixedBufFuture {
+        Runtime::with_current(Runtime::fixed_buf)
+    }
 }
 
 /// Register file descriptors for fixed-file operations with the current

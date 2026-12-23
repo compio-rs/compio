@@ -1,7 +1,7 @@
 use std::{io::ErrorKind, pin::pin};
 
 use compio_buf::{IoBufExt, IoBufMutExt};
-use compio_runtime::{FixedPool, Runtime, fixed_buf, register_pool, try_fixed_buf};
+use compio_runtime::{FixedPool, FixedRef, FixedRefExt, Runtime, register_pool};
 use futures_util::{FutureExt, StreamExt, future::FusedFuture, stream::FuturesUnordered};
 
 #[test]
@@ -22,11 +22,11 @@ fn runtime_handles_share_the_registered_pool() {
     rt.enter(|| register_pool(pool)).unwrap();
     let mut buf = handle.try_fixed_buf().unwrap().unwrap();
     buf.extend_from_slice(b"held").unwrap();
-    assert!(rt.enter(try_fixed_buf).unwrap().is_none());
+    assert!(rt.enter(FixedRef::try_get).unwrap().is_none());
 
     drop(rt);
     drop(buf);
-    let mut buf = handle.enter(try_fixed_buf).unwrap().unwrap();
+    let mut buf = handle.enter(FixedRef::try_get).unwrap().unwrap();
     assert!(buf.is_empty());
     assert_eq!(buf.buf_capacity(), 64);
 }
@@ -78,7 +78,7 @@ fn returned_slots_and_shutdown_wake_pending_waiters() {
     let b = next().unwrap();
     assert_ne!(a.index(), b.index());
 
-    let mut unpolled = pin!(rt.enter(fixed_buf));
+    let mut unpolled = pin!(rt.enter(FixedRef::get));
     drop(rt);
     assert!(!unpolled.is_terminated());
     let err = unpolled.as_mut().now_or_never().unwrap().unwrap_err();
@@ -102,7 +102,7 @@ fn cancelling_a_notified_waiter_passes_the_slot_to_the_next_task() {
         let task = {
             let mut first = pin!(rt.fixed_buf());
             assert!(first.as_mut().now_or_never().is_none());
-            let task = rt.spawn(fixed_buf());
+            let task = rt.spawn(FixedRef::get());
             rt.run();
             drop(view);
             task
@@ -114,7 +114,7 @@ fn cancelling_a_notified_waiter_passes_the_slot_to_the_next_task() {
             .unwrap()
             .unwrap();
         assert!(buf.is_empty());
-        assert!(try_fixed_buf().unwrap().is_none());
+        assert!(FixedRef::try_get().unwrap().is_none());
     });
 }
 
@@ -126,8 +126,6 @@ fn cloning_a_waker_can_reenter_checkout_and_return_a_slot() {
         task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
     };
 
-    use compio_runtime::FixedRef;
-
     thread_local! {
         static HELD: Cell<Option<FixedRef>> = const { Cell::new(None) };
         static WOKEN: Cell<bool> = const { Cell::new(false) };
@@ -135,7 +133,7 @@ fn cloning_a_waker_can_reenter_checkout_and_return_a_slot() {
 
     fn clone(data: *const ()) -> RawWaker {
         if let Some(buf) = HELD.take() {
-            assert!(try_fixed_buf().unwrap().is_none());
+            assert!(FixedRef::try_get().unwrap().is_none());
             drop(buf);
         }
         RawWaker::new(data, &VTABLE)
@@ -156,7 +154,7 @@ fn cloning_a_waker_can_reenter_checkout_and_return_a_slot() {
         .build()
         .unwrap();
     rt.enter(|| {
-        let held = try_fixed_buf().unwrap().unwrap();
+        let held = FixedRef::try_get().unwrap().unwrap();
         // SAFETY: The callbacks ignore the data pointer and only access
         // thread-local state.
         let waker = unsafe { Waker::new(ptr::null(), &VTABLE) };

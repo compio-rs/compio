@@ -13,7 +13,7 @@ use futures_util::future::FusedFuture;
 use super::ContextExt;
 
 /// The future returned by [`crate::Runtime::fixed_buf`] and
-/// [`crate::fixed_buf`]. Dropping it cancels any pending wait.
+/// [`crate::FixedRefExt::get`]. Dropping it cancels any pending wait.
 #[derive(Debug)]
 #[must_use = "futures do nothing unless polled"]
 pub struct FixedBufFuture {
