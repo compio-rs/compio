@@ -46,7 +46,7 @@ use std::{
 };
 
 use compio_driver::{AsRawFd, DriverType, OpCode, Proactor, ProactorBuilder, RawFd};
-pub use compio_driver::{BufferPool, ErrorExt};
+pub use compio_driver::{BufferPool, ErrorExt, FixedBuf, FixedPool, FixedPoolBuilder, FixedRef};
 pub use compio_executor::{Clock, JoinError, JoinHandle, ResumeUnwind, SpawnMeta, Timer, console};
 use compio_executor::{Executor, ExecutorConfig};
 use compio_log::{debug, instrument};
@@ -428,6 +428,53 @@ impl Runtime {
         self.driver.borrow_mut().buffer_pool()
     }
 
+    /// Transfer a fixed buffer pool to this runtime until shutdown.
+    ///
+    /// io_uring registers the buffers with the kernel. Other drivers use
+    /// ordinary I/O. If a pool was already registered or configured with
+    /// [`RuntimeBuilder::fixed_pool`], this returns
+    /// [`io::ErrorKind::ResourceBusy`]. On failure the supplied pool is
+    /// dropped.
+    pub fn register_pool(&self, pool: FixedPool) -> io::Result<()> {
+        self.driver.borrow_mut().register_pool(pool)
+    }
+
+    /// Take an empty buffer from this runtime's fixed pool without waiting.
+    ///
+    /// Returns `Ok(None)` if all buffers are in use. Use [`Self::fixed_buf`]
+    /// to wait for one instead.
+    ///
+    /// Configure a pool with [`RuntimeBuilder::fixed_pool`] or register one
+    /// with [`Self::register_pool`]. The first call initializes a pool
+    /// configured on the builder.
+    ///
+    /// Fixed I/O must run on this runtime. Dropping the buffer or its last
+    /// owned view returns the slot to the pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::NotFound`] if no pool was configured or
+    /// registered. The first call can also fail to allocate or register the
+    /// pool.
+    pub fn try_fixed_buf(&self) -> io::Result<Option<FixedRef>> {
+        self.driver.borrow_mut().try_fixed_buf()
+    }
+
+    /// Take an empty fixed buffer, waiting if all buffers are in use.
+    ///
+    /// Like [`Self::try_fixed_buf`], this initializes a configured pool on
+    /// first use. The future does not keep the runtime alive or reserve a
+    /// buffer before it is polled. Dropping a pending future cancels the wait.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::NotFound`] if no pool was configured or
+    /// registered, or the pool shuts down while waiting. Allocation and
+    /// registration errors are returned without waiting.
+    pub fn fixed_buf(&self) -> FixedBufFuture {
+        FixedBufFuture::new(&self.driver)
+    }
+
     /// Enable a disabled io-uring instance after registering resources and
     /// before calling [`block_on`](Self::block_on).
     ///
@@ -538,6 +585,18 @@ impl RuntimeBuilder {
     /// Replace proactor builder.
     pub fn with_proactor(&mut self, builder: ProactorBuilder) -> &mut Self {
         self.proactor_builder = builder;
+        self
+    }
+
+    /// Configure a separate fixed buffer pool for each runtime built here.
+    ///
+    /// Allocation and registration wait until the first call to
+    /// [`Runtime::fixed_buf`] or [`Runtime::try_fixed_buf`].
+    /// This configures the underlying [`ProactorBuilder`], so call it after
+    /// [`Self::with_proactor`] if using both. By default there is no fixed
+    /// pool.
+    pub fn fixed_pool(&mut self, builder: &FixedPoolBuilder) -> &mut Self {
+        self.proactor_builder.fixed_pool(builder);
         self
     }
 
@@ -719,6 +778,53 @@ pub fn submit<T: OpCode + 'static>(op: T) -> Submit<T> {
 /// [`Runtime::with_current`].
 pub fn submit_multi<T: OpCode + 'static>(op: T) -> SubmitMulti<T> {
     Runtime::with_current(|r| r.submit_multi(op))
+}
+
+/// Register a fixed buffer pool with the current runtime.
+///
+/// See [`Runtime::register_pool`] for details.
+///
+/// # Panics
+///
+/// Panics if there is no current runtime.
+pub fn register_pool(pool: FixedPool) -> io::Result<()> {
+    Runtime::with_current(|r| r.register_pool(pool))
+}
+
+/// Take an empty fixed buffer from the current runtime without waiting.
+///
+/// Configure the pool with [`RuntimeBuilder::fixed_pool`] or [`register_pool`].
+/// Returns `Ok(None)` if all buffers are in use. Use [`fixed_buf`] to wait
+/// for one instead.
+///
+/// # Errors
+///
+/// See [`Runtime::try_fixed_buf`] for pool configuration and initialization
+/// errors.
+///
+/// # Panics
+///
+/// Panics if there is no current runtime.
+pub fn try_fixed_buf() -> io::Result<Option<FixedRef>> {
+    Runtime::with_current(Runtime::try_fixed_buf)
+}
+
+/// Take an empty fixed buffer from the current runtime, waiting if necessary.
+///
+/// Configure the pool with [`RuntimeBuilder::fixed_pool`] or [`register_pool`],
+/// then use `fixed_buf().await?` for fixed I/O. Dropping a buffer or its last
+/// owned view makes the slot available again. Use [`try_fixed_buf`] to take
+/// a buffer without waiting.
+///
+/// # Errors
+///
+/// See [`Runtime::fixed_buf`] for pool initialization and shutdown errors.
+///
+/// # Panics
+///
+/// Panics if there is no current runtime.
+pub fn fixed_buf() -> FixedBufFuture {
+    Runtime::with_current(Runtime::fixed_buf)
 }
 
 /// Register file descriptors for fixed-file operations with the current
