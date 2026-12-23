@@ -110,6 +110,13 @@ impl EndpointState {
         }
     }
 
+    fn refuse(&mut self, incoming: quinn_proto::Incoming) {
+        self.stats.refused_handshakes += 1;
+        let mut resp_buf = Vec::new();
+        let transmit = self.endpoint.refuse(incoming, &mut resp_buf);
+        self.respond(resp_buf, transmit);
+    }
+
     fn wake_driver(&mut self) {
         if let Some(waker) = self.driver_waker.take() {
             waker.wake();
@@ -271,11 +278,7 @@ impl EndpointInner {
     }
 
     pub(crate) fn refuse(&self, incoming: quinn_proto::Incoming) {
-        let mut state = self.state.lock();
-        state.stats.refused_handshakes += 1;
-        let mut resp_buf = Vec::new();
-        let transmit = state.endpoint.refuse(incoming, &mut resp_buf);
-        state.respond(resp_buf, transmit);
+        self.state.lock().refuse(incoming);
     }
 
     #[allow(clippy::result_large_err)]
@@ -616,8 +619,12 @@ impl Endpoint {
     /// Close all of this endpoint's connections immediately and cease accepting
     /// new connections.
     ///
+    /// Incoming connection attempts that have not yet been returned by
+    /// [`wait_incoming()`] are refused.
+    ///
     /// See [`Connection::close()`] for details.
     ///
+    /// [`wait_incoming()`]: Endpoint::wait_incoming
     /// [`Connection::close()`]: crate::Connection::close
     pub fn close(&self, error_code: VarInt, reason: &[u8]) {
         let reason = Bytes::copy_from_slice(reason);
@@ -628,6 +635,9 @@ impl Endpoint {
         state.close = Some((error_code, reason.clone()));
         for conn in state.connections.values() {
             let _ = conn.send(ConnectionEvent::Close(error_code, reason.clone()));
+        }
+        while let Some(incoming) = state.incoming.pop_front() {
+            state.refuse(incoming);
         }
         state.on_incoming.notify(usize::MAX);
     }
