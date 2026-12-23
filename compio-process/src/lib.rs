@@ -261,7 +261,13 @@ impl Command {
 
     /// Executes the command as a child process, waiting for it to finish and
     /// collecting all of its output.
+    ///
+    /// `stdout` and `stderr` are configured to [`process::Stdio::piped`] so
+    /// their output is captured.
     pub async fn output(&mut self) -> io::Result<process::Output> {
+        self.0
+            .stdout(process::Stdio::piped())
+            .stderr(process::Stdio::piped());
         let child = self.spawn()?;
         child.wait_with_output().await
     }
@@ -386,6 +392,7 @@ impl Child {
     /// Simultaneously waits for the child to exit and collect all remaining
     /// output on the stdout/stderr handles, returning an Output instance.
     pub async fn wait_with_output(mut self) -> io::Result<process::Output> {
+        drop(self.stdin.take());
         let status = sys::child_wait(self.child);
         let stdout = if let Some(stdout) = &mut self.stdout {
             Either::Left(stdout.read_to_end(vec![]))
