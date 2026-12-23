@@ -205,11 +205,13 @@ impl ConnectionInner {
 
             while let Poll::Ready(event) = event_stream.poll_next_unpin(cx) {
                 let Some(event) = event else {
-                    state.terminate(ConnectionError::TransportError(TransportError {
-                        code: TransportErrorCode::INTERNAL_ERROR,
-                        frame: None,
-                        reason: "endpoint driver exited".into(),
-                    }));
+                    if state.error.is_none() {
+                        state.terminate(ConnectionError::TransportError(TransportError {
+                            code: TransportErrorCode::INTERNAL_ERROR,
+                            frame: None,
+                            reason: "endpoint driver exited".into(),
+                        }));
+                    }
                     return Poll::Ready(());
                 };
                 match event {
