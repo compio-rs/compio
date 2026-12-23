@@ -3,13 +3,11 @@ use std::{
     fmt::Debug,
     future::{Future, poll_fn},
     io,
-    mem::ManuallyDrop,
     net::{SocketAddr, SocketAddrV6},
     ops::Deref,
     pin::pin,
-    ptr,
-    sync::Arc,
-    task::{Context, Poll, Waker},
+    sync::{Arc, atomic::Ordering},
+    task::{Poll, Waker},
 };
 
 use compio_buf::{BufResult, bytes::Bytes};
@@ -17,9 +15,9 @@ use compio_log::{Instrument, error};
 #[cfg(rustls)]
 use compio_net::ToSocketAddrsAsync;
 use compio_net::UdpSocket;
-use compio_runtime::{JoinHandle, SpawnMeta};
+use compio_runtime::SpawnMeta;
 use flume::{Receiver, Sender, unbounded};
-use futures_util::{FutureExt, StreamExt, future, select_biased, task::AtomicWaker};
+use futures_util::{StreamExt, future::LocalBoxFuture};
 use quinn_proto::{
     ClientConfig, ConnectError, ConnectionError, ConnectionHandle, DatagramEvent, EndpointConfig,
     EndpointEvent, ServerConfig, Transmit, VarInt,
@@ -28,18 +26,23 @@ use rustc_hash::FxHashMap as HashMap;
 
 use crate::{
     Connecting, ConnectionEvent, Incoming, RecvMeta, Socket,
-    sync::{mutex_blocking::Mutex, shared::Shared},
+    sync::{atomic::AtomicUsize, event::Event, mutex_blocking::Mutex, shared::Shared},
 };
+
+// Beyond this, responses are dropped like lost packets, as quinn does.
+const MAX_RESPONSES: usize = 64;
 
 #[derive(Debug)]
 struct EndpointState {
     endpoint: quinn_proto::Endpoint,
-    worker: Option<JoinHandle<()>>,
+    stopping: bool,
+    driver_exited: bool,
     connections: HashMap<ConnectionHandle, Sender<ConnectionEvent>>,
     close: Option<(VarInt, Bytes)>,
-    exit_on_idle: bool,
     incoming: VecDeque<quinn_proto::Incoming>,
-    incoming_wakers: VecDeque<Waker>,
+    on_incoming: Event,
+    responses: VecDeque<(Vec<u8>, Transmit)>,
+    driver_waker: Option<Waker>,
     stats: EndpointStats,
 }
 
@@ -58,7 +61,7 @@ pub struct EndpointStats {
 }
 
 impl EndpointState {
-    fn handle_data(&mut self, meta: RecvMeta, buf: &[u8], respond_fn: impl Fn(Vec<u8>, Transmit)) {
+    fn handle_data(&mut self, meta: RecvMeta, buf: &[u8]) {
         // Empty UDP datagrams are not valid QUIC packets. Calling
         // `chunks(0)` would panic with "chunk size must be non-zero".
         if meta.len == 0 {
@@ -83,7 +86,7 @@ impl EndpointState {
                         self.incoming.push_back(incoming);
                     } else {
                         let transmit = self.endpoint.refuse(incoming, &mut resp_buf);
-                        respond_fn(resp_buf, transmit);
+                        self.respond(resp_buf, transmit);
                     }
                 }
                 Some(DatagramEvent::ConnectionEvent(ch, event)) => {
@@ -93,9 +96,30 @@ impl EndpointState {
                         .unwrap()
                         .send(ConnectionEvent::Proto(event));
                 }
-                Some(DatagramEvent::Response(transmit)) => respond_fn(resp_buf, transmit),
+                Some(DatagramEvent::Response(transmit)) => self.respond(resp_buf, transmit),
                 None => {}
             }
+        }
+    }
+
+    fn respond(&mut self, buf: Vec<u8>, transmit: Transmit) {
+        // The driver only exits with handles left after a fatal socket error.
+        if !self.driver_exited && self.responses.len() < MAX_RESPONSES {
+            self.responses.push_back((buf, transmit));
+            self.wake_driver();
+        }
+    }
+
+    fn refuse(&mut self, incoming: quinn_proto::Incoming) {
+        self.stats.refused_handshakes += 1;
+        let mut resp_buf = Vec::new();
+        let transmit = self.endpoint.refuse(incoming, &mut resp_buf);
+        self.respond(resp_buf, transmit);
+    }
+
+    fn wake_driver(&mut self) {
+        if let Some(waker) = self.driver_waker.take() {
+            waker.wake();
         }
     }
 
@@ -116,19 +140,6 @@ impl EndpointState {
         self.connections.is_empty()
     }
 
-    fn poll_incoming(&mut self, cx: &mut Context) -> Poll<Option<quinn_proto::Incoming>> {
-        if self.close.is_none() {
-            if let Some(incoming) = self.incoming.pop_front() {
-                Poll::Ready(Some(incoming))
-            } else {
-                self.incoming_wakers.push_back(cx.waker().clone());
-                Poll::Pending
-            }
-        } else {
-            Poll::Ready(None)
-        }
-    }
-
     #[track_caller]
     fn new_connection(
         &mut self,
@@ -142,7 +153,11 @@ impl EndpointState {
             tx.send(ConnectionEvent::Close(*error_code, reason.clone()))
                 .unwrap();
         }
-        self.connections.insert(handle, tx);
+        // Closing the channel right away ends the connection before it can
+        // send a handshake that no driver would see answered.
+        if !self.driver_exited {
+            self.connections.insert(handle, tx);
+        }
         Connecting::new(handle, conn, socket, events_tx, rx)
     }
 }
@@ -163,7 +178,8 @@ pub(crate) struct EndpointInner {
     socket: Socket,
     ipv6: bool,
     events: ChannelPair<(ConnectionHandle, EndpointEvent)>,
-    done: AtomicWaker,
+    // Live `EndpointRef`s; the driver holds a bare `Shared` and is not counted.
+    ref_count: AtomicUsize,
 }
 
 impl EndpointInner {
@@ -184,18 +200,20 @@ impl EndpointInner {
                     allow_mtud,
                     None,
                 ),
-                worker: None,
+                stopping: false,
+                driver_exited: false,
                 connections: HashMap::default(),
                 close: None,
-                exit_on_idle: false,
                 incoming: VecDeque::new(),
-                incoming_wakers: VecDeque::new(),
+                on_incoming: Event::new(),
+                responses: VecDeque::new(),
+                driver_waker: None,
                 stats: EndpointStats::default(),
             }),
             socket,
             ipv6,
             events: unbounded(),
-            done: AtomicWaker::new(),
+            ref_count: AtomicUsize::new(1),
         })
     }
 
@@ -208,7 +226,7 @@ impl EndpointInner {
     ) -> Result<Connecting, ConnectError> {
         let mut state = self.state.lock();
 
-        if state.worker.is_none() {
+        if state.stopping || state.driver_exited {
             return Err(ConnectError::EndpointStopping);
         }
         if remote.is_ipv6() && !self.ipv6 {
@@ -233,20 +251,6 @@ impl EndpointInner {
         Ok(state.new_connection(handle, conn, self.socket.clone(), self.events.0.clone()))
     }
 
-    fn respond(&self, buf: Vec<u8>, transmit: Transmit) {
-        let socket = self.socket.clone();
-        // Name the task: the caller of this is compio rather than user code, so
-        // its location alone does not say what the task is.
-        let meta = SpawnMeta::capture().named("quic::respond");
-        compio_runtime::spawn_at(
-            async move {
-                socket.send(buf, &transmit).await;
-            },
-            meta,
-        )
-        .detach();
-    }
-
     #[track_caller]
     pub(crate) fn accept(
         &self,
@@ -266,7 +270,7 @@ impl EndpointInner {
             }
             Err(err) => {
                 if let Some(transmit) = err.response {
-                    self.respond(resp_buf, transmit);
+                    state.respond(resp_buf, transmit);
                 }
                 Err(err.cause)
             }
@@ -274,11 +278,7 @@ impl EndpointInner {
     }
 
     pub(crate) fn refuse(&self, incoming: quinn_proto::Incoming) {
-        let mut state = self.state.lock();
-        state.stats.refused_handshakes += 1;
-        let mut resp_buf = Vec::new();
-        let transmit = state.endpoint.refuse(incoming, &mut resp_buf);
-        self.respond(resp_buf, transmit);
+        self.state.lock().refuse(incoming);
     }
 
     #[allow(clippy::result_large_err)]
@@ -289,7 +289,7 @@ impl EndpointInner {
         let mut state = self.state.lock();
         let mut resp_buf = Vec::new();
         let transmit = state.endpoint.retry(incoming, &mut resp_buf)?;
-        self.respond(resp_buf, transmit);
+        state.respond(resp_buf, transmit);
         Ok(())
     }
 
@@ -300,119 +300,120 @@ impl EndpointInner {
     }
 
     async fn run(&self) -> io::Result<()> {
-        let respond_fn = |buf: Vec<u8>, transmit: Transmit| self.respond(buf, transmit);
+        // Same as quinn.
+        const IO_LOOP_BOUND: usize = 160;
 
-        let mut recv_fut = pin!(
-            self.socket
-                .recv(Vec::with_capacity(
-                    self.state
-                        .lock()
-                        .endpoint
-                        .config()
-                        .get_max_udp_payload_size()
-                        .min(64 * 1024) as usize
-                        * self.socket.max_gro_segments(),
-                ))
-                .fuse()
-        );
+        // Runs however the driver ends, including when its task is dropped.
+        struct ExitGuard<'a>(&'a EndpointInner);
 
-        let mut event_stream = self.events.1.stream().ready_chunks(100);
-
-        loop {
-            // `select_biased!` polls the branches in this order, so the outcome
-            // depends only on which sources are ready. Connection events come
-            // first, so received datagrams see up-to-date connection state and
-            // a flood of datagrams cannot hold them back.
-            let mut state = select_biased! {
-                events = event_stream.select_next_some() => {
-                    let mut state = self.state.lock();
-                    for (ch, event) in events {
-                        state.handle_event(ch, event);
-                    }
-                    state
-                },
-                BufResult(res, recv_buf) = recv_fut => {
-                    let mut state = self.state.lock();
-                    match res {
-                        Ok(Some(meta)) => state.handle_data(meta, &recv_buf, respond_fn),
-                        Ok(None) => {}
-                        Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
-                        Err(e) => break Err(e),
-                    }
-                    recv_fut.set(self.socket.recv(recv_buf).fuse());
-                    state
-                },
-            };
-
-            if state.exit_on_idle && state.is_idle() {
-                break Ok(());
-            }
-            if !state.incoming.is_empty() {
-                let n = state.incoming.len().min(state.incoming_wakers.len());
-                state.incoming_wakers.drain(..n).for_each(Waker::wake);
+        impl Drop for ExitGuard<'_> {
+            fn drop(&mut self) {
+                let mut state = self.0.state.lock();
+                state.driver_exited = true;
+                state.connections.clear();
+                state.on_incoming.notify(usize::MAX);
             }
         }
+
+        let _exit = ExitGuard(self);
+
+        let closing =
+            |state: &EndpointState| self.ref_count.load(Ordering::Relaxed) == 0 && state.is_idle();
+        let mut recv = pin!(
+            self.socket.recv(Vec::with_capacity(
+                self.state
+                    .lock()
+                    .endpoint
+                    .config()
+                    .get_max_udp_payload_size()
+                    .min(64 * 1024) as usize
+                    * self.socket.max_gro_segments(),
+            ))
+        );
+        let mut events = self.events.1.stream();
+        let mut responding = Vec::<LocalBoxFuture<'_, ()>>::new();
+
+        poll_fn(|cx| {
+            // Events first, so datagrams see up-to-date connection state.
+            let mut handled = 0;
+            let closing_now = {
+                let mut state = self.state.lock();
+                while handled < IO_LOOP_BOUND
+                    && let Poll::Ready(Some((ch, event))) = events.poll_next_unpin(cx)
+                {
+                    state.handle_event(ch, event);
+                    handled += 1;
+                }
+                closing(&state)
+            };
+            let mut keep_going = handled == IO_LOOP_BOUND;
+
+            // Drain fully, or the socket may overflow while others run.
+            while !closing_now && let Poll::Ready(BufResult(res, buf)) = recv.as_mut().poll(cx) {
+                match res {
+                    Ok(Some(meta)) => self.state.lock().handle_data(meta, &buf),
+                    Ok(None) => {}
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+                recv.set(self.socket.recv(buf));
+            }
+
+            {
+                let mut state = self.state.lock();
+                while responding.len() < MAX_RESPONSES
+                    && let Some((buf, transmit)) = state.responses.pop_front()
+                {
+                    responding.push(Box::pin(async move {
+                        self.socket.send(buf, &transmit).await;
+                    }));
+                }
+            }
+            responding.retain_mut(|send| send.as_mut().poll(cx).is_pending());
+
+            let mut state = self.state.lock();
+            if !state.incoming.is_empty() {
+                state.on_incoming.notify(usize::MAX);
+            }
+            if closing(&state) && state.responses.is_empty() && responding.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            // Responses queued since the loop above may have found no waker.
+            keep_going |= !state.responses.is_empty() && responding.len() < MAX_RESPONSES;
+            if keep_going {
+                cx.waker().wake_by_ref();
+            } else {
+                state.driver_waker = Some(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct EndpointRef(Shared<EndpointInner>);
 
 impl EndpointRef {
-    fn into_inner(self) -> Shared<EndpointInner> {
-        let this = ManuallyDrop::new(self);
-        // SAFETY: `this` is not dropped here, and we're consuming Self
-        unsafe { ptr::read(&this.0) }
-    }
-
     async fn shutdown(self) -> io::Result<()> {
-        let (worker, idle) = {
-            let mut state = self.0.state.lock();
-            let idle = state.is_idle();
-            if !idle {
-                state.exit_on_idle = true;
-            }
-            (state.worker.take(), idle)
-        };
-        if let Some(worker) = worker {
-            if idle {
-                worker.cancel().await;
-            } else {
-                _ = worker.await;
-            }
-        }
+        self.state.lock().stopping = true;
+        let socket = self.socket.clone();
+        drop(self);
+        socket.close().await
+    }
+}
 
-        let mut this = Some(self.into_inner());
-        let inner = poll_fn(move |cx| {
-            let s = match Shared::try_unwrap(this.take().unwrap()) {
-                Ok(inner) => return Poll::Ready(inner),
-                Err(s) => s,
-            };
-
-            s.done.register(cx.waker());
-
-            match Shared::try_unwrap(s) {
-                Ok(inner) => Poll::Ready(inner),
-                Err(s) => {
-                    this.replace(s);
-                    Poll::Pending
-                }
-            }
-        })
-        .await;
-
-        inner.socket.close().await
+impl Clone for EndpointRef {
+    fn clone(&self) -> Self {
+        self.ref_count.fetch_add(1, Ordering::Relaxed);
+        Self(self.0.clone())
     }
 }
 
 impl Drop for EndpointRef {
     fn drop(&mut self) {
-        if Shared::strong_count(&self.0) == 2 {
-            // There are actually two cases:
-            // 1. User is trying to shutdown the socket.
-            self.0.done.wake();
-            // 2. User dropped the endpoint but the worker is still running.
-            self.0.state.lock().exit_on_idle = true;
+        if self.ref_count.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.state.lock().wake_driver();
         }
     }
 }
@@ -469,16 +470,9 @@ impl Endpoint {
         default_client_config: Option<ClientConfig>,
         meta: SpawnMeta,
     ) -> io::Result<Self> {
-        let inner = EndpointRef(Shared::new(EndpointInner::new(
-            socket,
-            config,
-            server_config,
-        )?));
-        // See the note in `respond` on why this task is named. Its metadata is
-        // taken rather than captured here, since the constructors that reach us
-        // return a future, and whoever called one is long gone by the time it
-        // is polled.
-        let worker = compio_runtime::spawn_at(
+        let inner = Shared::new(EndpointInner::new(socket, config, server_config)?);
+        // Named, as compio rather than user code spawns it; see `worker_meta`.
+        compio_runtime::spawn_at(
             {
                 let inner = inner.clone();
                 async move {
@@ -489,10 +483,10 @@ impl Endpoint {
                 .in_current_span()
             },
             meta,
-        );
-        inner.state.lock().worker = Some(worker);
+        )
+        .detach();
         Ok(Self {
-            inner,
+            inner: EndpointRef(inner),
             default_client_config,
         })
     }
@@ -577,15 +571,26 @@ impl Endpoint {
     /// Wait for the next incoming connection attempt from a client.
     ///
     /// Yields [`Incoming`]s, or `None` if the endpoint is
-    /// [`close`](Self::close)d. [`Incoming`] can be `await`ed to obtain the
-    /// final [`Connection`](crate::Connection), or used to e.g. filter
-    /// connection attempts or force address validation, or converted into an
-    /// intermediate `Connecting` future which can be used to e.g. send 0.5-RTT
-    /// data.
+    /// [`close`](Self::close)d or its driver has exited. [`Incoming`] can be
+    /// `await`ed to obtain the final [`Connection`](crate::Connection), or used
+    /// to e.g. filter connection attempts or force address validation, or
+    /// converted into an intermediate `Connecting` future which can be used to
+    /// e.g. send 0.5-RTT data.
     pub async fn wait_incoming(&self) -> Option<Incoming> {
-        future::poll_fn(|cx| self.inner.state.lock().poll_incoming(cx))
-            .await
-            .map(|incoming| Incoming::new(incoming, self.inner.clone()))
+        let incoming = loop {
+            let listener = {
+                let mut state = self.inner.state.lock();
+                if state.close.is_some() || state.driver_exited {
+                    break None;
+                }
+                if let Some(incoming) = state.incoming.pop_front() {
+                    break Some(incoming);
+                }
+                state.on_incoming.listen()
+            };
+            listener.await;
+        };
+        incoming.map(|incoming| Incoming::new(incoming, self.inner.clone()))
     }
 
     /// Replace the server configuration, affecting new incoming connections
@@ -614,8 +619,12 @@ impl Endpoint {
     /// Close all of this endpoint's connections immediately and cease accepting
     /// new connections.
     ///
+    /// Incoming connection attempts that have not yet been returned by
+    /// [`wait_incoming()`] are refused.
+    ///
     /// See [`Connection::close()`] for details.
     ///
+    /// [`wait_incoming()`]: Endpoint::wait_incoming
     /// [`Connection::close()`]: crate::Connection::close
     pub fn close(&self, error_code: VarInt, reason: &[u8]) {
         let reason = Bytes::copy_from_slice(reason);
@@ -627,7 +636,10 @@ impl Endpoint {
         for conn in state.connections.values() {
             let _ = conn.send(ConnectionEvent::Close(error_code, reason.clone()));
         }
-        state.incoming_wakers.drain(..).for_each(Waker::wake);
+        while let Some(incoming) = state.incoming.pop_front() {
+            state.refuse(incoming);
+        }
+        state.on_incoming.notify(usize::MAX);
     }
 
     /// Gracefully shutdown the endpoint.
