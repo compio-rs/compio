@@ -17,7 +17,10 @@ use compio_net::ToSocketAddrsAsync;
 use compio_net::UdpSocket;
 use compio_runtime::SpawnMeta;
 use flume::{Receiver, Sender, unbounded};
-use futures_util::{StreamExt, future};
+use futures_util::{
+    StreamExt,
+    future::{self, LocalBoxFuture},
+};
 use quinn_proto::{
     ClientConfig, ConnectError, ConnectionError, ConnectionHandle, DatagramEvent, EndpointConfig,
     EndpointEvent, ServerConfig, Transmit, VarInt,
@@ -29,6 +32,9 @@ use crate::{
     sync::{atomic::AtomicUsize, mutex_blocking::Mutex, shared::Shared},
 };
 
+// Beyond this, responses are dropped like lost packets, as quinn does.
+const MAX_RESPONSES: usize = 64;
+
 #[derive(Debug)]
 struct EndpointState {
     endpoint: quinn_proto::Endpoint,
@@ -37,6 +43,7 @@ struct EndpointState {
     close: Option<(VarInt, Bytes)>,
     incoming: VecDeque<quinn_proto::Incoming>,
     incoming_wakers: VecDeque<Waker>,
+    responses: VecDeque<(Vec<u8>, Transmit)>,
     driver_waker: Option<Waker>,
     stats: EndpointStats,
 }
@@ -56,7 +63,7 @@ pub struct EndpointStats {
 }
 
 impl EndpointState {
-    fn handle_data(&mut self, meta: RecvMeta, buf: &[u8], respond_fn: impl Fn(Vec<u8>, Transmit)) {
+    fn handle_data(&mut self, meta: RecvMeta, buf: &[u8]) {
         // Empty UDP datagrams are not valid QUIC packets. Calling
         // `chunks(0)` would panic with "chunk size must be non-zero".
         if meta.len == 0 {
@@ -81,7 +88,7 @@ impl EndpointState {
                         self.incoming.push_back(incoming);
                     } else {
                         let transmit = self.endpoint.refuse(incoming, &mut resp_buf);
-                        respond_fn(resp_buf, transmit);
+                        self.respond(resp_buf, transmit);
                     }
                 }
                 Some(DatagramEvent::ConnectionEvent(ch, event)) => {
@@ -91,9 +98,16 @@ impl EndpointState {
                         .unwrap()
                         .send(ConnectionEvent::Proto(event));
                 }
-                Some(DatagramEvent::Response(transmit)) => respond_fn(resp_buf, transmit),
+                Some(DatagramEvent::Response(transmit)) => self.respond(resp_buf, transmit),
                 None => {}
             }
+        }
+    }
+
+    fn respond(&mut self, buf: Vec<u8>, transmit: Transmit) {
+        if self.responses.len() < MAX_RESPONSES {
+            self.responses.push_back((buf, transmit));
+            self.wake_driver();
         }
     }
 
@@ -194,6 +208,7 @@ impl EndpointInner {
                 close: None,
                 incoming: VecDeque::new(),
                 incoming_wakers: VecDeque::new(),
+                responses: VecDeque::new(),
                 driver_waker: None,
                 stats: EndpointStats::default(),
             }),
@@ -238,20 +253,6 @@ impl EndpointInner {
         Ok(state.new_connection(handle, conn, self.socket.clone(), self.events.0.clone()))
     }
 
-    fn respond(&self, buf: Vec<u8>, transmit: Transmit) {
-        let socket = self.socket.clone();
-        // Name the task: the caller of this is compio rather than user code, so
-        // its location alone does not say what the task is.
-        let meta = SpawnMeta::capture().named("quic::respond");
-        compio_runtime::spawn_at(
-            async move {
-                socket.send(buf, &transmit).await;
-            },
-            meta,
-        )
-        .detach();
-    }
-
     #[track_caller]
     pub(crate) fn accept(
         &self,
@@ -271,7 +272,7 @@ impl EndpointInner {
             }
             Err(err) => {
                 if let Some(transmit) = err.response {
-                    self.respond(resp_buf, transmit);
+                    state.respond(resp_buf, transmit);
                 }
                 Err(err.cause)
             }
@@ -283,7 +284,7 @@ impl EndpointInner {
         state.stats.refused_handshakes += 1;
         let mut resp_buf = Vec::new();
         let transmit = state.endpoint.refuse(incoming, &mut resp_buf);
-        self.respond(resp_buf, transmit);
+        state.respond(resp_buf, transmit);
     }
 
     #[allow(clippy::result_large_err)]
@@ -294,7 +295,7 @@ impl EndpointInner {
         let mut state = self.state.lock();
         let mut resp_buf = Vec::new();
         let transmit = state.endpoint.retry(incoming, &mut resp_buf)?;
-        self.respond(resp_buf, transmit);
+        state.respond(resp_buf, transmit);
         Ok(())
     }
 
@@ -308,8 +309,8 @@ impl EndpointInner {
         // Same as quinn.
         const IO_LOOP_BOUND: usize = 160;
 
-        let respond_fn = |buf: Vec<u8>, transmit: Transmit| self.respond(buf, transmit);
-
+        let closing =
+            |state: &EndpointState| self.ref_count.load(Ordering::Relaxed) == 0 && state.is_idle();
         let mut recv = pin!(
             self.socket.recv(Vec::with_capacity(
                 self.state
@@ -322,11 +323,12 @@ impl EndpointInner {
             ))
         );
         let mut events = self.events.1.stream();
+        let mut responding = Vec::<LocalBoxFuture<'_, ()>>::new();
 
         poll_fn(|cx| {
             // Events first, so datagrams see up-to-date connection state.
             let mut handled = 0;
-            {
+            let closing_now = {
                 let mut state = self.state.lock();
                 while handled < IO_LOOP_BOUND
                     && let Poll::Ready(Some((ch, event))) = events.poll_next_unpin(cx)
@@ -334,15 +336,14 @@ impl EndpointInner {
                     state.handle_event(ch, event);
                     handled += 1;
                 }
-                if self.ref_count.load(Ordering::Relaxed) == 0 && state.is_idle() {
-                    return Poll::Ready(Ok(()));
-                }
-            }
+                closing(&state)
+            };
+            let mut keep_going = handled == IO_LOOP_BOUND;
 
             // Drain fully, or the socket may overflow while others run.
-            while let Poll::Ready(BufResult(res, buf)) = recv.as_mut().poll(cx) {
+            while !closing_now && let Poll::Ready(BufResult(res, buf)) = recv.as_mut().poll(cx) {
                 match res {
-                    Ok(Some(meta)) => self.state.lock().handle_data(meta, &buf, respond_fn),
+                    Ok(Some(meta)) => self.state.lock().handle_data(meta, &buf),
                     Ok(None) => {}
                     Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
                     Err(e) => return Poll::Ready(Err(e)),
@@ -350,12 +351,29 @@ impl EndpointInner {
                 recv.set(self.socket.recv(buf));
             }
 
+            {
+                let mut state = self.state.lock();
+                while responding.len() < MAX_RESPONSES
+                    && let Some((buf, transmit)) = state.responses.pop_front()
+                {
+                    responding.push(Box::pin(async move {
+                        self.socket.send(buf, &transmit).await;
+                    }));
+                }
+            }
+            responding.retain_mut(|send| send.as_mut().poll(cx).is_pending());
+
             let mut state = self.state.lock();
             if !state.incoming.is_empty() {
                 let n = state.incoming.len().min(state.incoming_wakers.len());
                 state.incoming_wakers.drain(..n).for_each(Waker::wake);
             }
-            if handled == IO_LOOP_BOUND {
+            if closing(&state) && state.responses.is_empty() && responding.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            // Responses queued since the loop above may have found no waker.
+            keep_going |= !state.responses.is_empty() && responding.len() < MAX_RESPONSES;
+            if keep_going {
                 cx.waker().wake_by_ref();
             } else {
                 state.driver_waker = Some(cx.waker().clone());
@@ -446,10 +464,7 @@ impl Endpoint {
         meta: SpawnMeta,
     ) -> io::Result<Self> {
         let inner = Shared::new(EndpointInner::new(socket, config, server_config)?);
-        // See the note in `respond` on why this task is named. Its metadata is
-        // taken rather than captured here, since the constructors that reach us
-        // return a future, and whoever called one is long gone by the time it
-        // is polled.
+        // Named, as compio rather than user code spawns it; see `worker_meta`.
         compio_runtime::spawn_at(
             {
                 let inner = inner.clone();
