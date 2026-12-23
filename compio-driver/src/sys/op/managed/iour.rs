@@ -8,13 +8,13 @@ use std::{
 
 use compio_buf::{BufResult, IntoInner, IoBuf, IoBufMut, SetLenExt};
 use io_uring::{opcode, squeue::Flags, types::Fd};
+use linux_raw_sys::io_uring::IORING_RECV_MULTISHOT;
 use rustix::net::{RecvFlags, ReturnFlags};
 use socket2::{SockAddr, SockAddrStorage, socklen_t};
 
 use crate::{
-    AsSocketState, BufferPool, BufferRef, Extra, IourOpCode as OpCode, OpEntry,
-    op::TakeBuffer,
-    sys::pal::{is_kernel_at_least, set_poll_first},
+    AsSocketState, BufferPool, BufferRef, Extra, IourOpCode as OpCode, OpEntry, is_op_supported,
+    op::TakeBuffer, sys::pal::set_poll_first,
 };
 
 /// Read a file at specified position into specified buffer.
@@ -561,17 +561,13 @@ impl<S> RecvMulti<S> {
 unsafe impl<S: AsSocketState> OpCode for RecvMulti<S> {
     type Control = ();
 
-    fn create_entry(&mut self, control: &mut Self::Control) -> OpEntry {
-        if is_kernel_at_least((6, 0)) {
-            let fd = self.inner.fd.as_fd().as_raw_fd();
-            opcode::RecvMulti::new(Fd(fd), self.inner.buffer_group)
-                .flags(self.inner.flags.bits() as _)
-                .len(self.inner.len)
-                .build()
-                .into()
-        } else {
-            self.create_entry_fallback(control)
-        }
+    fn create_entry(&mut self, _control: &mut Self::Control) -> OpEntry {
+        let fd = self.inner.fd.as_fd().as_raw_fd();
+        opcode::RecvMulti::new(Fd(fd), self.inner.buffer_group)
+            .flags(self.inner.flags.bits() as _)
+            .len(self.inner.len)
+            .build()
+            .into()
     }
 
     fn create_entry_fallback(&mut self, control: &mut Self::Control) -> OpEntry {
@@ -802,7 +798,7 @@ unsafe impl<S: AsFd> OpCode for RecvMsgMultiImpl<S> {
 
 struct RecvMsgMultiResultFallback {
     buffer: BufferRef,
-    control: BufferRef,
+    control: Vec<u8>,
     addr: Option<SockAddr>,
     return_flags: ReturnFlags,
 }
@@ -834,14 +830,24 @@ impl IntoInner for RecvMsgMultiResultFallback {
 }
 
 struct RecvMsgMultiFallback<S: AsFd> {
-    op: RecvMsgManaged<BufferRef, S>,
+    op: RecvMsgManaged<Vec<u8>, S>,
     len: usize,
 }
 
 impl<S: AsFd> RecvMsgMultiFallback<S> {
     pub fn new(fd: S, pool: &BufferPool, control_len: usize, flags: RecvFlags) -> io::Result<Self> {
+        // The kernel advances `msg_controllen` by `CMSG_SPACE`, including
+        // padding that it does not write. Zero-initialize the allocation, but
+        // keep the vector length at zero so `advance_to` can set the actual
+        // control length once the operation completes.
+        let mut control = vec![0u8; control_len];
+        control.clear();
         Ok(Self {
-            op: RecvMsgManaged::new(fd, pool, 0, pool.pop()?.with_capacity(control_len), flags)?,
+            // With buffer selection, kernels before 6.0 treat a zero length as
+            // a zero-byte receive, which discards UDP datagrams. Use a length
+            // larger than any buffer pool entry (while fitting the kernel's
+            // `int`), and let buffer selection clamp it to the selected buffer.
+            op: RecvMsgManaged::new(fd, pool, i32::MAX as usize, control, flags)?,
             len: 0,
         })
     }
@@ -999,7 +1005,7 @@ pub struct RecvMsgMulti<S: AsFd> {
 impl<S: AsFd> RecvMsgMulti<S> {
     /// Create [`RecvMsgMulti`].
     pub fn new(fd: S, pool: &BufferPool, control_len: usize, flags: RecvFlags) -> io::Result<Self> {
-        let inner = if is_kernel_at_least((6, 0)) {
+        let inner = if is_op_supported((opcode::RecvMsgMulti::CODE, IORING_RECV_MULTISHOT as u16)) {
             RecvMsgMultiInner::Impl(RecvMsgMultiImpl::new(fd, pool, control_len, flags)?)
         } else {
             RecvMsgMultiInner::Fallback(RecvMsgMultiFallback::new(fd, pool, control_len, flags)?)
