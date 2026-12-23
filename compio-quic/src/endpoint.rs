@@ -3,12 +3,10 @@ use std::{
     fmt::Debug,
     future::{Future, poll_fn},
     io,
-    mem::ManuallyDrop,
     net::{SocketAddr, SocketAddrV6},
     ops::Deref,
     pin::pin,
-    ptr,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     task::{Context, Poll, Waker},
 };
 
@@ -17,9 +15,9 @@ use compio_log::{Instrument, error};
 #[cfg(rustls)]
 use compio_net::ToSocketAddrsAsync;
 use compio_net::UdpSocket;
-use compio_runtime::{JoinHandle, SpawnMeta};
+use compio_runtime::SpawnMeta;
 use flume::{Receiver, Sender, unbounded};
-use futures_util::{StreamExt, future, task::AtomicWaker};
+use futures_util::{StreamExt, future};
 use quinn_proto::{
     ClientConfig, ConnectError, ConnectionError, ConnectionHandle, DatagramEvent, EndpointConfig,
     EndpointEvent, ServerConfig, Transmit, VarInt,
@@ -28,18 +26,18 @@ use rustc_hash::FxHashMap as HashMap;
 
 use crate::{
     Connecting, ConnectionEvent, Incoming, RecvMeta, Socket,
-    sync::{mutex_blocking::Mutex, shared::Shared},
+    sync::{atomic::AtomicUsize, mutex_blocking::Mutex, shared::Shared},
 };
 
 #[derive(Debug)]
 struct EndpointState {
     endpoint: quinn_proto::Endpoint,
-    worker: Option<JoinHandle<()>>,
+    stopping: bool,
     connections: HashMap<ConnectionHandle, Sender<ConnectionEvent>>,
     close: Option<(VarInt, Bytes)>,
-    exit_on_idle: bool,
     incoming: VecDeque<quinn_proto::Incoming>,
     incoming_wakers: VecDeque<Waker>,
+    driver_waker: Option<Waker>,
     stats: EndpointStats,
 }
 
@@ -96,6 +94,12 @@ impl EndpointState {
                 Some(DatagramEvent::Response(transmit)) => respond_fn(resp_buf, transmit),
                 None => {}
             }
+        }
+    }
+
+    fn wake_driver(&mut self) {
+        if let Some(waker) = self.driver_waker.take() {
+            waker.wake();
         }
     }
 
@@ -163,7 +167,8 @@ pub(crate) struct EndpointInner {
     socket: Socket,
     ipv6: bool,
     events: ChannelPair<(ConnectionHandle, EndpointEvent)>,
-    done: AtomicWaker,
+    // Live `EndpointRef`s; the driver holds a bare `Shared` and is not counted.
+    ref_count: AtomicUsize,
 }
 
 impl EndpointInner {
@@ -184,18 +189,18 @@ impl EndpointInner {
                     allow_mtud,
                     None,
                 ),
-                worker: None,
+                stopping: false,
                 connections: HashMap::default(),
                 close: None,
-                exit_on_idle: false,
                 incoming: VecDeque::new(),
                 incoming_wakers: VecDeque::new(),
+                driver_waker: None,
                 stats: EndpointStats::default(),
             }),
             socket,
             ipv6,
             events: unbounded(),
-            done: AtomicWaker::new(),
+            ref_count: AtomicUsize::new(1),
         })
     }
 
@@ -208,7 +213,7 @@ impl EndpointInner {
     ) -> Result<Connecting, ConnectError> {
         let mut state = self.state.lock();
 
-        if state.worker.is_none() {
+        if state.stopping {
             return Err(ConnectError::EndpointStopping);
         }
         if remote.is_ipv6() && !self.ipv6 {
@@ -329,7 +334,7 @@ impl EndpointInner {
                     state.handle_event(ch, event);
                     handled += 1;
                 }
-                if state.exit_on_idle && state.is_idle() {
+                if self.ref_count.load(Ordering::Relaxed) == 0 && state.is_idle() {
                     return Poll::Ready(Ok(()));
                 }
             }
@@ -352,6 +357,8 @@ impl EndpointInner {
             }
             if handled == IO_LOOP_BOUND {
                 cx.waker().wake_by_ref();
+            } else {
+                state.driver_waker = Some(cx.waker().clone());
             }
             Poll::Pending
         })
@@ -359,64 +366,29 @@ impl EndpointInner {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct EndpointRef(Shared<EndpointInner>);
 
 impl EndpointRef {
-    fn into_inner(self) -> Shared<EndpointInner> {
-        let this = ManuallyDrop::new(self);
-        // SAFETY: `this` is not dropped here, and we're consuming Self
-        unsafe { ptr::read(&this.0) }
-    }
-
     async fn shutdown(self) -> io::Result<()> {
-        let (worker, idle) = {
-            let mut state = self.0.state.lock();
-            let idle = state.is_idle();
-            if !idle {
-                state.exit_on_idle = true;
-            }
-            (state.worker.take(), idle)
-        };
-        if let Some(worker) = worker {
-            if idle {
-                worker.cancel().await;
-            } else {
-                _ = worker.await;
-            }
-        }
+        self.state.lock().stopping = true;
+        let socket = self.socket.clone();
+        drop(self);
+        socket.close().await
+    }
+}
 
-        let mut this = Some(self.into_inner());
-        let inner = poll_fn(move |cx| {
-            let s = match Shared::try_unwrap(this.take().unwrap()) {
-                Ok(inner) => return Poll::Ready(inner),
-                Err(s) => s,
-            };
-
-            s.done.register(cx.waker());
-
-            match Shared::try_unwrap(s) {
-                Ok(inner) => Poll::Ready(inner),
-                Err(s) => {
-                    this.replace(s);
-                    Poll::Pending
-                }
-            }
-        })
-        .await;
-
-        inner.socket.close().await
+impl Clone for EndpointRef {
+    fn clone(&self) -> Self {
+        self.ref_count.fetch_add(1, Ordering::Relaxed);
+        Self(self.0.clone())
     }
 }
 
 impl Drop for EndpointRef {
     fn drop(&mut self) {
-        if Shared::strong_count(&self.0) == 2 {
-            // There are actually two cases:
-            // 1. User is trying to shutdown the socket.
-            self.0.done.wake();
-            // 2. User dropped the endpoint but the worker is still running.
-            self.0.state.lock().exit_on_idle = true;
+        if self.ref_count.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.state.lock().wake_driver();
         }
     }
 }
@@ -473,16 +445,12 @@ impl Endpoint {
         default_client_config: Option<ClientConfig>,
         meta: SpawnMeta,
     ) -> io::Result<Self> {
-        let inner = EndpointRef(Shared::new(EndpointInner::new(
-            socket,
-            config,
-            server_config,
-        )?));
+        let inner = Shared::new(EndpointInner::new(socket, config, server_config)?);
         // See the note in `respond` on why this task is named. Its metadata is
         // taken rather than captured here, since the constructors that reach us
         // return a future, and whoever called one is long gone by the time it
         // is polled.
-        let worker = compio_runtime::spawn_at(
+        compio_runtime::spawn_at(
             {
                 let inner = inner.clone();
                 async move {
@@ -493,10 +461,10 @@ impl Endpoint {
                 .in_current_span()
             },
             meta,
-        );
-        inner.state.lock().worker = Some(worker);
+        )
+        .detach();
         Ok(Self {
-            inner,
+            inner: EndpointRef(inner),
             default_client_config,
         })
     }
