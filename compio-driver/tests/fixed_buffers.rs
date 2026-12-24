@@ -17,17 +17,14 @@ fn fixed_slots_are_exclusive_and_recycled() {
         .fixed_pool(FixedPool::builder().count(3).buffer_len(64))
         .build()
         .unwrap();
-    let mut first = driver.fixed_buf().unwrap();
-    let second = driver.fixed_buf().unwrap();
+    let mut first = driver.try_fixed_buf().unwrap().unwrap();
+    let second = driver.try_fixed_buf().unwrap().unwrap();
     assert_eq!(
         driver.register_pool(slots(1)).unwrap_err().kind(),
         io::ErrorKind::ResourceBusy
     );
-    let third = driver.fixed_buf().unwrap();
-    assert_eq!(
-        driver.fixed_buf().unwrap_err().kind(),
-        io::ErrorKind::ResourceBusy
-    );
+    let third = driver.try_fixed_buf().unwrap().unwrap();
+    assert!(driver.try_fixed_buf().unwrap().is_none());
     assert_eq!(first.buf_capacity(), 64);
     first.extend_from_slice(b"hello").unwrap();
     assert!(first.reserve(60).is_err());
@@ -37,10 +34,64 @@ fn fixed_slots_are_exclusive_and_recycled() {
     assert_ne!(index, third.index());
     let ptr = first.as_ptr();
     drop(first);
-    let recycled = driver.fixed_buf().unwrap();
+    let recycled = driver.try_fixed_buf().unwrap().unwrap();
     assert_eq!(recycled.index(), index);
     assert_eq!(recycled.as_ptr(), ptr);
     assert!(recycled.is_empty());
+}
+
+#[test]
+fn waking_a_waiter_can_return_another_slot() {
+    use std::{
+        cell::Cell,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::{Wake, Waker},
+    };
+
+    use compio_driver::{FixedRef, PushEntry};
+
+    thread_local! {
+        static HELD: Cell<Option<FixedRef>> = const { Cell::new(None) };
+    }
+
+    struct Release(AtomicUsize);
+
+    impl Wake for Release {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            drop(HELD.take());
+        }
+    }
+
+    let mut driver = ProactorBuilder::new().build().unwrap();
+    let release = Arc::new(Release(AtomicUsize::new(0)));
+    let waker = Waker::from(release.clone());
+    assert_eq!(
+        driver.fixed_buf(&waker).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    driver.register_pool(slots(2)).unwrap();
+    let first = driver.fixed_buf(&waker).unwrap().take_ready().unwrap();
+    HELD.set(Some(driver.try_fixed_buf().unwrap().unwrap()));
+
+    let PushEntry::Pending(a) = driver.fixed_buf(Waker::noop()).unwrap() else {
+        panic!("both slots are in use");
+    };
+    let PushEntry::Pending(a) = a.poll(&waker).unwrap() else {
+        panic!("replacing the waker must not take a slot");
+    };
+    let PushEntry::Pending(b) = driver.fixed_buf(&waker).unwrap() else {
+        panic!("both slots are in use");
+    };
+    assert_eq!(release.0.load(Ordering::Relaxed), 0);
+    drop(first);
+    assert_eq!(release.0.load(Ordering::Relaxed), 2);
+    let a = a.poll(&waker).unwrap().take_ready().unwrap();
+    let b = b.poll(&waker).unwrap().take_ready().unwrap();
+    assert_ne!(a.index(), b.index());
 }
 
 #[test]
@@ -80,14 +131,11 @@ fn lazy_pool_releases_only_idle_slots_on_shutdown() {
         io::ErrorKind::ResourceBusy
     );
     assert_eq!(LIVE.load(Ordering::Relaxed), 0);
-    let mut buf = driver.fixed_buf().unwrap();
+    let mut buf = driver.try_fixed_buf().unwrap().unwrap();
     assert_eq!(LIVE.load(Ordering::Relaxed), 3);
-    let second = driver.fixed_buf().unwrap();
-    let third = driver.fixed_buf().unwrap();
-    assert_eq!(
-        driver.fixed_buf().unwrap_err().kind(),
-        io::ErrorKind::ResourceBusy
-    );
+    let second = driver.try_fixed_buf().unwrap().unwrap();
+    let third = driver.try_fixed_buf().unwrap().unwrap();
+    assert!(driver.try_fixed_buf().unwrap().is_none());
     drop(second);
     buf.extend_from_slice(b"held").unwrap();
     assert_eq!(LIVE.load(Ordering::Relaxed), 3);
@@ -108,7 +156,7 @@ fn invalid_configuration_fails_on_each_access() {
         .unwrap();
     for _ in 0..2 {
         assert_eq!(
-            driver.fixed_buf().unwrap_err().kind(),
+            driver.try_fixed_buf().unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
     }
@@ -162,8 +210,8 @@ cfg_select! {
 
             fn round_trip(mut driver: Proactor) {
                 driver.register_pool(slots(2)).unwrap();
-                let _first = driver.fixed_buf().unwrap();
-                let mut buf = driver.fixed_buf().unwrap();
+                let _first = driver.try_fixed_buf().unwrap().unwrap();
+                let mut buf = driver.try_fixed_buf().unwrap().unwrap();
                 assert_eq!(buf.index(), 1);
                 buf.extend_from_slice(b"ab").unwrap();
                 let (socket, mut peer) = UnixStream::pair().unwrap();
@@ -189,7 +237,7 @@ cfg_select! {
                 peer.read_exact(&mut out).unwrap();
                 assert_eq!(&out, b"bcd");
                 drop(view);
-                assert_eq!(driver.fixed_buf().unwrap().index(), 1);
+                assert_eq!(driver.try_fixed_buf().unwrap().unwrap().index(), 1);
             }
 
             #[test]
@@ -225,15 +273,13 @@ cfg_select! {
                         let (socket, _peer) = UnixStream::pair().unwrap();
                         let socket = SharedFd::new(socket);
                         driver.register_pool(slots(1)).unwrap();
-                        let op = ReadFixed::new(socket.clone(), driver.fixed_buf().unwrap());
+                        let buf = driver.try_fixed_buf().unwrap().unwrap();
+                        let op = ReadFixed::new(socket.clone(), buf);
                         let PushEntry::Pending(_) = driver.push(op) else {
                             panic!("idle read must be pending");
                         };
                         driver.flush();
-                        assert_eq!(
-                            driver.fixed_buf().unwrap_err().kind(),
-                            io::ErrorKind::ResourceBusy
-                        );
+                        assert!(driver.try_fixed_buf().unwrap().is_none());
                         drop(driver);
                         assert!(socket.try_unwrap().is_ok(), "pending read was not released");
                     }

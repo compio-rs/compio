@@ -1,21 +1,22 @@
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     io,
-    mem::MaybeUninit,
+    mem::{self, MaybeUninit},
     ops::{Deref, DerefMut},
     rc::Rc,
     slice,
+    task::Waker,
 };
 
 use compio_buf::{IoBuf, IoBufMut, SetLen, Slice, Uninit};
 
 use crate::{
-    BoxAllocator, BufferAllocator, Driver,
+    BoxAllocator, BufferAllocator, Driver, Proactor, PushEntry,
     buffer_alloc::{BufPtr, BufferAlloc},
 };
 
-type Queue = VecDeque<(u16, BufPtr)>;
+type Slot = (u16, BufPtr);
 
 /// Allocated slots ready for ownership transfer to
 /// [`crate::Proactor::register_pool`].
@@ -34,9 +35,26 @@ pub struct FixedPoolBuilder {
 struct Shared {
     alloc: BufferAlloc,
     size: u32,
+    free: RefCell<Option<VecDeque<Slot>>>,
+    waiters: RefCell<Waiters>,
+}
 
-    // None once the owning pool has released its idle slots.
-    free: RefCell<Option<Queue>>,
+#[derive(Debug, Default)]
+struct Waiters {
+    next: u64,
+    pending: BTreeMap<u64, Waker>,
+    active: usize,
+}
+
+/// A pending request for a fixed buffer from [`crate::Proactor::fixed_buf`].
+///
+/// Call [`Self::poll`] after a wake or to replace the waker. Dropping the
+/// request cancels it and passes any unused notification to the next waiter.
+#[derive(Debug)]
+#[must_use = "dropping the waiter cancels the request"]
+pub struct FixedBufWaiter {
+    pool: Rc<Shared>,
+    id: u64,
 }
 
 impl FixedPoolBuilder {
@@ -70,7 +88,8 @@ impl FixedPoolBuilder {
         let pool = FixedPool(Rc::new(Shared {
             alloc: self.alloc,
             size,
-            free: RefCell::new(Some(Queue::with_capacity(self.count.into()))),
+            free: RefCell::new(Some(VecDeque::with_capacity(self.count.into()))),
+            waiters: RefCell::default(),
         }));
         {
             let mut queue = pool.0.free.borrow_mut();
@@ -90,7 +109,7 @@ pub(super) enum FixedPoolState {
 }
 
 impl FixedPoolState {
-    pub(super) fn pop(&mut self, driver: &mut Driver) -> io::Result<FixedRef> {
+    fn get(&mut self, driver: &mut Driver) -> io::Result<&Rc<Shared>> {
         loop {
             match self {
                 Self::Empty => return Err(io::ErrorKind::NotFound.into()),
@@ -98,9 +117,13 @@ impl FixedPoolState {
                     let pool = builder.build()?;
                     self.init(driver, pool)?;
                 }
-                Self::Init(pool) => return pool.pop(),
+                Self::Init(pool) => return Ok(&pool.0),
             }
         }
+    }
+
+    pub(super) fn pop(&mut self, driver: &mut Driver) -> io::Result<Option<FixedRef>> {
+        self.get(driver)?.pop()
     }
 
     pub(super) fn init(&mut self, driver: &mut Driver, pool: FixedPool) -> io::Result<()> {
@@ -155,6 +178,10 @@ impl Drop for FixedPool {
             // SAFETY: Only idle slots are in the queue.
             unsafe { self.0.alloc.deallocate(ptr, self.0.size) }
         }
+        let pending = mem::take(&mut self.0.waiters.borrow_mut().pending);
+        for waker in pending.into_values() {
+            waker.wake();
+        }
     }
 }
 
@@ -167,22 +194,121 @@ impl FixedPool {
             size: 8192,
         }
     }
+}
 
-    fn pop(&self) -> io::Result<FixedRef> {
-        let shared = &self.0;
-        let (index, ptr) = shared
-            .free
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
+impl Shared {
+    fn pop(self: &Rc<Self>) -> io::Result<Option<FixedRef>> {
+        let mut slots = self.free.borrow_mut();
+        let free = slots.as_mut().ok_or(io::ErrorKind::NotFound)?;
+        Ok(free
             .pop_front()
-            .ok_or(io::ErrorKind::ResourceBusy)?;
-        Ok(FixedRef {
-            pool: Rc::clone(shared),
-            index,
-            ptr,
-            len: 0,
+            .map(|slot| FixedRef::new(Rc::clone(self), slot)))
+    }
+
+    fn recheck(self: &Rc<Self>, waker: &Waker) -> io::Result<PushEntry<Waker, FixedRef>> {
+        // Cloning a waker can return a slot. Recheck before going to sleep.
+        let waker = waker.clone();
+        Ok(match self.pop()? {
+            Some(buf) => PushEntry::Ready(buf),
+            None => PushEntry::Pending(waker),
         })
+    }
+
+    fn waiter(self: Rc<Self>, waker: Waker) -> FixedBufWaiter {
+        let mut waiters = self.waiters.borrow_mut();
+        let id = waiters.next;
+        waiters.next += 1;
+        waiters.active += 1;
+        waiters.pending.insert(id, waker);
+        drop(waiters);
+        FixedBufWaiter { pool: self, id }
+    }
+
+    fn notify(&self, available: usize) {
+        let mut waiters = self.waiters.borrow_mut();
+        let notified = waiters.active - waiters.pending.len();
+        if available > notified
+            && let Some((_, waker)) = waiters.pending.pop_first()
+        {
+            // Waking a task can synchronously return another slot or cancel
+            // a waiter. Commit the notification before calling user code.
+            drop(waiters);
+            waker.wake();
+        }
+    }
+}
+
+impl FixedBufWaiter {
+    /// Like [`Proactor::fixed_buf`], but releases the proactor guard before
+    /// cloning `waker` so the clone callback can borrow the proactor again.
+    pub fn checkout(
+        mut driver: impl DerefMut<Target = Proactor>,
+        waker: &Waker,
+    ) -> io::Result<PushEntry<Self, FixedRef>> {
+        let proactor = &mut *driver;
+        let pool = proactor.fixed_pool.get(&mut proactor.driver)?;
+        if let Some(buf) = pool.pop()? {
+            return Ok(PushEntry::Ready(buf));
+        }
+        // Until registration, notify must not count us as already woken.
+        let pool = Rc::clone(pool);
+        drop(driver);
+        let entry = pool.recheck(waker)?;
+        Ok(entry.map_pending(|waker| pool.waiter(waker)))
+    }
+
+    /// Try to take a buffer, updating the waker if still pending.
+    ///
+    /// A wake does not reserve a buffer. If another checkout took the slot,
+    /// keep the returned waiter for the next wake.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::NotFound`] if the proactor has shut down.
+    pub fn poll(self, waker: &Waker) -> io::Result<PushEntry<Self, FixedRef>> {
+        if self
+            .pool
+            .waiters
+            .borrow()
+            .pending
+            .get(&self.id)
+            .is_some_and(|w| w.will_wake(waker))
+        {
+            return Ok(PushEntry::Pending(self));
+        }
+        if let Some(buf) = self.pool.pop()? {
+            return Ok(PushEntry::Ready(buf));
+        }
+        let entry = self.pool.recheck(waker)?;
+        Ok(entry.map_pending(|waker| self.update(waker)))
+    }
+
+    fn update(self, waker: Waker) -> Self {
+        let old = self
+            .pool
+            .waiters
+            .borrow_mut()
+            .pending
+            .insert(self.id, waker);
+        drop(old);
+        self
+    }
+}
+
+impl Drop for FixedBufWaiter {
+    fn drop(&mut self) {
+        let mut waiters = self.pool.waiters.borrow_mut();
+        waiters.active -= 1;
+        let pending = waiters.pending.remove(&self.id);
+        drop(waiters);
+
+        // If cancelled after notification, pass the idle slot on.
+        if pending.is_none() {
+            let available = self.pool.free.borrow().as_ref().map_or(0, VecDeque::len);
+            if available != 0 {
+                self.pool.notify(available);
+            }
+        }
     }
 }
 
@@ -201,16 +327,31 @@ pub struct FixedRef {
 
 impl Drop for FixedRef {
     fn drop(&mut self) {
-        if let Some(free) = self.pool.free.borrow_mut().as_mut() {
-            free.push_back((self.index, self.ptr));
+        let mut slots = self.pool.free.borrow_mut();
+        let Some(free) = slots.as_mut() else {
+            drop(slots);
+            // SAFETY: The pool is gone and this lease owns the slot.
+            unsafe { self.pool.alloc.deallocate(self.ptr, self.pool.size) }
             return;
-        }
-        // SAFETY: The pool is gone and this lease owns the slot.
-        unsafe { self.pool.alloc.deallocate(self.ptr, self.pool.size) }
+        };
+        free.push_back((self.index, self.ptr));
+        let count = free.len();
+        drop(slots);
+
+        self.pool.notify(count);
     }
 }
 
 impl FixedRef {
+    fn new(pool: Rc<Shared>, (index, ptr): Slot) -> Self {
+        Self {
+            pool,
+            index,
+            ptr,
+            len: 0,
+        }
+    }
+
     /// The slot index in the originating pool.
     pub fn index(&self) -> u16 {
         self.index
