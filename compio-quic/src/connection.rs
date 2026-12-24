@@ -111,6 +111,48 @@ impl ConnectionState {
         }
     }
 
+    fn forward_app_events(&mut self) {
+        while let Some(event) = self.conn.poll() {
+            use quinn_proto::Event::*;
+            match event {
+                HandshakeDataReady => {
+                    if let Some(waker) = self.on_handshake_data.take() {
+                        waker.wake()
+                    }
+                }
+                Connected => {
+                    self.connected = true;
+                    if let Some(waker) = self.on_connected.take() {
+                        waker.wake()
+                    }
+                    if self.conn.side().is_client() && !self.conn.accepted_0rtt() {
+                        // Wake up rejected 0-RTT streams so they can fail
+                        // immediately with `ZeroRttRejected` errors.
+                        wake_all_streams(&mut self.writable);
+                        wake_all_streams(&mut self.readable);
+                        wake_all_streams(&mut self.stopped);
+                    }
+                }
+                ConnectionLost { reason } => self.terminate(reason.into()),
+                Stream(StreamEvent::Readable { id }) => wake_stream(id, &mut self.readable),
+                Stream(StreamEvent::Writable { id }) => wake_stream(id, &mut self.writable),
+                Stream(StreamEvent::Finished { id }) => wake_stream(id, &mut self.stopped),
+                Stream(StreamEvent::Stopped { id, .. }) => {
+                    wake_stream(id, &mut self.stopped);
+                    wake_stream(id, &mut self.writable);
+                }
+                Stream(StreamEvent::Available { dir }) => self.stream_available[dir as usize]
+                    .drain(..)
+                    .for_each(Waker::wake),
+                Stream(StreamEvent::Opened { dir }) => self.stream_opened[dir as usize]
+                    .drain(..)
+                    .for_each(Waker::wake),
+                DatagramReceived => self.datagram_received.drain(..).for_each(Waker::wake),
+                DatagramsUnblocked => self.datagrams_unblocked.drain(..).for_each(Waker::wake),
+            }
+        }
+    }
+
     #[cfg(rustls)]
     fn handshake_data(&self) -> Option<Box<HandshakeData>> {
         self.conn
@@ -240,6 +282,8 @@ impl ConnectionInner {
 
             while let Poll::Ready(event) = event_stream.poll_next_unpin(cx) {
                 let Some(event) = event else {
+                    // The events above may have closed the connection.
+                    state.forward_app_events();
                     if state.error.is_none() {
                         state.terminate(ConnectionError::TransportError(TransportError {
                             code: TransportErrorCode::INTERNAL_ERROR,
@@ -265,45 +309,7 @@ impl ConnectionInner {
                 }
             }
 
-            while let Some(event) = state.conn.poll() {
-                use quinn_proto::Event::*;
-                match event {
-                    HandshakeDataReady => {
-                        if let Some(waker) = state.on_handshake_data.take() {
-                            waker.wake()
-                        }
-                    }
-                    Connected => {
-                        state.connected = true;
-                        if let Some(waker) = state.on_connected.take() {
-                            waker.wake()
-                        }
-                        if state.conn.side().is_client() && !state.conn.accepted_0rtt() {
-                            // Wake up rejected 0-RTT streams so they can fail
-                            // immediately with `ZeroRttRejected` errors.
-                            wake_all_streams(&mut state.writable);
-                            wake_all_streams(&mut state.readable);
-                            wake_all_streams(&mut state.stopped);
-                        }
-                    }
-                    ConnectionLost { reason } => state.terminate(reason.into()),
-                    Stream(StreamEvent::Readable { id }) => wake_stream(id, &mut state.readable),
-                    Stream(StreamEvent::Writable { id }) => wake_stream(id, &mut state.writable),
-                    Stream(StreamEvent::Finished { id }) => wake_stream(id, &mut state.stopped),
-                    Stream(StreamEvent::Stopped { id, .. }) => {
-                        wake_stream(id, &mut state.stopped);
-                        wake_stream(id, &mut state.writable);
-                    }
-                    Stream(StreamEvent::Available { dir }) => state.stream_available[dir as usize]
-                        .drain(..)
-                        .for_each(Waker::wake),
-                    Stream(StreamEvent::Opened { dir }) => state.stream_opened[dir as usize]
-                        .drain(..)
-                        .for_each(Waker::wake),
-                    DatagramReceived => state.datagram_received.drain(..).for_each(Waker::wake),
-                    DatagramsUnblocked => state.datagrams_unblocked.drain(..).for_each(Waker::wake),
-                }
-            }
+            state.forward_app_events();
 
             if state.conn.is_drained() {
                 if transmitter.is_empty() {
