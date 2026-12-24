@@ -646,7 +646,7 @@ impl Endpoint {
     ///
     /// Wait for all connections on the endpoint to be cleanly shut down and
     /// close the underlying socket. This will wait for all clones of the
-    /// endpoint, all connections and all streams to be dropped before
+    /// endpoint to be dropped and all connections to be drained before
     /// closing the socket.
     ///
     /// Waiting for this condition before exiting ensures that a good-faith

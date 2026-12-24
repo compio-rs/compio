@@ -146,7 +146,6 @@ fn register(wakers: &mut VecDeque<Waker>, waker: &Waker) {
 pub(crate) struct ConnectionInner {
     state: Mutex<ConnectionState>,
     handle: ConnectionHandle,
-    socket: Socket,
     events_tx: Sender<(ConnectionHandle, EndpointEvent)>,
     events_rx: Receiver<ConnectionEvent>,
     // Handles to this connection, not counting its driver.
@@ -187,7 +186,6 @@ impl ConnectionInner {
     fn new(
         handle: ConnectionHandle,
         conn: quinn_proto::Connection,
-        socket: Socket,
         events_tx: Sender<(ConnectionHandle, EndpointEvent)>,
         events_rx: Receiver<ConnectionEvent>,
     ) -> Self {
@@ -211,7 +209,6 @@ impl ConnectionInner {
                 stopped: HashMap::default(),
             }),
             handle,
-            socket,
             events_tx,
             events_rx,
             ref_count: AtomicUsize::new(1),
@@ -233,7 +230,7 @@ impl ConnectionInner {
         }
     }
 
-    async fn run(&self) {
+    async fn run(&self, socket: Socket) {
         let mut timer = Timer::new();
         let mut event_stream = self.events_rx.stream();
         let mut transmitter = Transmitter::new();
@@ -258,7 +255,7 @@ impl ConnectionInner {
                 }
             }
 
-            let mut keep_going = transmitter.drive(&self.socket, &mut state.conn, cx);
+            let mut keep_going = transmitter.drive(&socket, &mut state.conn, cx);
             keep_going |= timer.drive(&mut state.conn, cx);
 
             // Hold `Drained` back until in-flight sends finish.
@@ -444,9 +441,7 @@ impl Connecting {
         events_tx: Sender<(ConnectionHandle, EndpointEvent)>,
         events_rx: Receiver<ConnectionEvent>,
     ) -> Self {
-        let inner = Shared::new(ConnectionInner::new(
-            handle, conn, socket, events_tx, events_rx,
-        ));
+        let inner = Shared::new(ConnectionInner::new(handle, conn, events_tx, events_rx));
         // Name the task: the caller of this is compio rather than user code, so
         // its location alone does not say what the task is.
         // Unlike the endpoint's worker, this one can be attributed to the user:
@@ -456,7 +451,7 @@ impl Connecting {
         let worker = compio_runtime::spawn_at(
             {
                 let inner = inner.clone();
-                async move { inner.run().await }.in_current_span()
+                async move { inner.run(socket).await }.in_current_span()
             },
             meta,
         );
