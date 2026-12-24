@@ -163,3 +163,40 @@ async fn recv_stream_cancel_stop_drop() {
 
     endpoint.shutdown().await.unwrap();
 }
+
+#[compio_macros::test]
+async fn implicit_close_after_last_stream() {
+    let _guard = subscribe();
+
+    let (server_config, client_config) = config_pair(None);
+    let mut endpoint = Endpoint::server("127.0.0.1:0", server_config)
+        .await
+        .unwrap();
+    endpoint.default_client_config = Some(client_config);
+
+    let (server_conn, client_conn) = join!(
+        async { endpoint.wait_incoming().await.unwrap().await.unwrap() },
+        async {
+            endpoint
+                .connect(endpoint.local_addr().unwrap(), "localhost", None)
+                .unwrap()
+                .await
+                .unwrap()
+        },
+    );
+
+    let send = client_conn.open_uni().unwrap();
+    drop(client_conn);
+    drop(send);
+
+    assert_eq!(
+        server_conn.closed().await,
+        ConnectionError::ApplicationClosed(compio_quic::ApplicationClose {
+            error_code: 0u32.into(),
+            reason: Default::default(),
+        })
+    );
+
+    drop(server_conn);
+    endpoint.shutdown().await.unwrap();
+}

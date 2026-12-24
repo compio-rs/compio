@@ -2,7 +2,9 @@ use std::{
     collections::VecDeque,
     fmt::Debug,
     net::{IpAddr, SocketAddr},
+    ops::Deref,
     pin::Pin,
+    sync::atomic::Ordering,
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
@@ -30,6 +32,7 @@ use thiserror::Error;
 use crate::{
     RecvStream, SendStream, Socket,
     sync::{
+        atomic::AtomicUsize,
         event::Event,
         mutex_blocking::{Mutex, MutexGuard},
         shared::Shared,
@@ -146,11 +149,37 @@ pub(crate) struct ConnectionInner {
     socket: Socket,
     events_tx: Sender<(ConnectionHandle, EndpointEvent)>,
     events_rx: Receiver<ConnectionEvent>,
+    // Handles to this connection, not counting its driver.
+    ref_count: AtomicUsize,
 }
 
-fn implicit_close(this: &Shared<ConnectionInner>) {
-    if Shared::strong_count(this) == 2 {
-        this.state().close(0u32.into(), Bytes::new())
+/// A counted handle to a connection, closing it once the last one is dropped.
+#[derive(Debug)]
+pub(crate) struct ConnectionRef(Shared<ConnectionInner>);
+
+impl Clone for ConnectionRef {
+    fn clone(&self) -> Self {
+        self.ref_count.fetch_add(1, Ordering::Relaxed);
+        Self(self.0.clone())
+    }
+}
+
+impl Drop for ConnectionRef {
+    fn drop(&mut self) {
+        if self.ref_count.fetch_sub(1, Ordering::Relaxed) == 1 {
+            let mut state = self.state();
+            if !state.conn.is_closed() {
+                state.close(0u32.into(), Bytes::new());
+            }
+        }
+    }
+}
+
+impl Deref for ConnectionRef {
+    type Target = ConnectionInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
@@ -185,6 +214,7 @@ impl ConnectionInner {
             socket,
             events_tx,
             events_rx,
+            ref_count: AtomicUsize::new(1),
         }
     }
 
@@ -369,7 +399,7 @@ macro_rules! conn_fn {
         /// Peer addresses and connection IDs can change, but this value will remain
         /// fixed for the lifetime of the connection.
         pub fn stable_id(&self) -> usize {
-            Shared::as_ptr(&self.0) as usize
+            Shared::as_ptr(&self.0.0) as usize
         }
 
         /// Derive keying material from this connection's TLS session secrets.
@@ -401,7 +431,7 @@ macro_rules! conn_fn {
 /// In-progress connection attempt future
 #[derive(Debug)]
 #[must_use = "futures/streams/sinks do nothing unless you `.await` or poll them"]
-pub struct Connecting(Shared<ConnectionInner>);
+pub struct Connecting(ConnectionRef);
 
 impl Connecting {
     conn_fn!();
@@ -431,7 +461,7 @@ impl Connecting {
             meta,
         );
         inner.state().worker = Some(worker);
-        Self(inner)
+        Self(ConnectionRef(inner))
     }
 
     /// Parameters negotiated during the handshake.
@@ -532,15 +562,12 @@ impl Future for Connecting {
     }
 }
 
-impl Drop for Connecting {
-    fn drop(&mut self) {
-        implicit_close(&self.0)
-    }
-}
-
 /// A QUIC connection.
+///
+/// Once every handle, including streams, is dropped, the connection is closed
+/// with error code 0, abandoning any data not yet delivered.
 #[derive(Debug, Clone)]
-pub struct Connection(Shared<ConnectionInner>);
+pub struct Connection(ConnectionRef);
 
 impl Connection {
     conn_fn!();
@@ -935,17 +962,11 @@ impl Connection {
 
 impl PartialEq for Connection {
     fn eq(&self, other: &Self) -> bool {
-        Shared::ptr_eq(&self.0, &other.0)
+        Shared::ptr_eq(&self.0.0, &other.0.0)
     }
 }
 
 impl Eq for Connection {}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        implicit_close(&self.0)
-    }
-}
 
 struct Timer(Option<(Instant, Sleep)>);
 
@@ -1264,7 +1285,7 @@ pub(crate) mod h3_impl {
     }
 
     impl<B> BidiStream<B> {
-        pub(crate) fn new(conn: Shared<ConnectionInner>, stream: StreamId, is_0rtt: bool) -> Self {
+        pub(crate) fn new(conn: ConnectionRef, stream: StreamId, is_0rtt: bool) -> Self {
             Self {
                 send: SendStream::new(conn.clone(), stream, is_0rtt),
                 recv: RecvStream::new(conn, stream, is_0rtt),
