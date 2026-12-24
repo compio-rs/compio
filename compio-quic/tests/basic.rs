@@ -119,6 +119,37 @@ async fn read_after_close() {
 }
 
 #[compio_macros::test]
+async fn read_to_end_into_short_capacity() {
+    let _guard = subscribe();
+
+    let endpoint = endpoint().await;
+
+    const MSG: &[u8] = b"longer than the capacity";
+
+    join!(
+        async {
+            let conn = endpoint.wait_incoming().await.unwrap().await.unwrap();
+            let mut s = conn.open_uni().unwrap();
+            s.write_all(MSG).await.unwrap();
+            s.finish().unwrap();
+            let _ = s.stopped().await;
+        },
+        async {
+            let conn = endpoint
+                .connect(endpoint.local_addr().unwrap(), "localhost", None)
+                .unwrap()
+                .await
+                .unwrap();
+            let mut recv = conn.accept_uni().await.unwrap();
+            let (_, buf) = recv.read_to_end(Vec::with_capacity(10)).await.unwrap();
+            assert_eq!(buf, MSG);
+        },
+    );
+
+    endpoint.shutdown().await.unwrap();
+}
+
+#[compio_macros::test]
 async fn close_after_poll_stopped_loses_nothing() {
     let _guard = subscribe();
 
