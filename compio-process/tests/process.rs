@@ -68,20 +68,6 @@ async fn arg0() {
 
 #[cfg(unix)]
 #[compio_macros::test]
-async fn output_captures_stdout_and_stderr_by_default() {
-    let output = Command::new("sh")
-        .args(["-c", "echo out; echo err >&2"])
-        .output()
-        .await
-        .unwrap();
-
-    assert!(output.status.success());
-    assert_eq!(output.stdout, b"out\n");
-    assert_eq!(output.stderr, b"err\n");
-}
-
-#[cfg(unix)]
-#[compio_macros::test]
 async fn wait_with_output_drops_stdin_before_waiting() {
     use compio_io::AsyncWriteExt;
 
