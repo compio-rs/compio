@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0-beta.3](https://github.com/compio-rs/compio/compare/compio-executor-v0.2.0-beta.2...compio-executor-v0.2.0-beta.3) - 2026-12-26
+
+### Changed
+
+- [**breaking**] blocking pool ([#1201](https://github.com/compio-rs/compio/pull/1201))
+
+### Fixed
+
+- *(executor)* drop detached results before the last waker is released ([#1239](https://github.com/compio-rs/compio/pull/1239))
+- *(executor)* waker re-entrant ([#1213](https://github.com/compio-rs/compio/pull/1213))
+- *(executor)* account for remote wakes discarded by clear ([#1203](https://github.com/compio-rs/compio/pull/1203))
+- *(executor)* race condition in remote join handle ([#1186](https://github.com/compio-rs/compio/pull/1186))
+
+### Other
+
+- *(executor,runtime)* [**breaking**] adapt task polling to a target tick duration ([#1199](https://github.com/compio-rs/compio/pull/1199))
+- *(executor)* remove the cold task list ([#1189](https://github.com/compio-rs/compio/pull/1189))
+- *(executor)* fix docs.rs badge label in README ([#1170](https://github.com/compio-rs/compio/pull/1170))
+
 ## 0.2.0-beta.2 - 2026-11-29
 
 ### Added
