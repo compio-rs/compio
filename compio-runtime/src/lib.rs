@@ -49,6 +49,9 @@ use compio_driver::{AsRawFd, DriverType, OpCode, Proactor, ProactorBuilder, RawF
 pub use compio_driver::{BufferPool, ErrorExt, FixedBuf, FixedPool, FixedPoolBuilder, FixedRef};
 pub use compio_executor::{Clock, JoinError, JoinHandle, ResumeUnwind, SpawnMeta, Timer, console};
 use compio_executor::{Executor, ExecutorConfig};
+#[cfg(compio_sim)]
+#[cfg_attr(docsrs, doc(cfg(compio_sim)))]
+pub use compio_executor::{Scheduler, SchedulerFactory, TaskGroup, TaskKey};
 use compio_log::{debug, instrument};
 
 use crate::affinity::bind_to_cpu_set;
@@ -68,18 +71,18 @@ fn not_in_compio_runtime() -> ! {
 /// It is a thread-local runtime, meaning it cannot be sent to other threads.
 #[derive(Clone)]
 pub struct Runtime {
-    scheduler: Rc<Scheduler>,
+    scheduler: Rc<Tasks>,
     driver: Rc<RefCell<Proactor>>,
     #[cfg(feature = "time")]
     timer_runtime: Rc<RefCell<TimerRuntime>>,
 }
 
-struct Scheduler {
+struct Tasks {
     executor: Executor,
     deferred: RefCell<Vec<Waker>>,
 }
 
-impl Scheduler {
+impl Tasks {
     fn wake_deferred(&self) {
         let mut wakers = {
             let mut deferred = self.deferred.borrow_mut();
@@ -193,6 +196,74 @@ impl Runtime {
     /// The return value indicates whether there are still tasks in the queue.
     pub fn run(&self) -> bool {
         self.scheduler.executor.tick()
+    }
+
+    /// Low level API to control the runtime.
+    ///
+    /// Returns whether a task is scheduled to run, or a cancelled task waits
+    /// to be dropped, so that [`run`](Self::run) has work to do.
+    ///
+    /// A loop driving several runtimes on one thread uses this to find the
+    /// runtimes that a task of another one has woken.
+    ///
+    /// **Unstable**: only available with `RUSTFLAGS="--cfg compio_sim"`, and
+    /// may change in any release.
+    #[cfg(compio_sim)]
+    #[cfg_attr(docsrs, doc(cfg(compio_sim)))]
+    pub fn has_scheduled_tasks(&self) -> bool {
+        self.scheduler.executor.has_task()
+    }
+
+    /// Returns the group that a task spawned now gets.
+    ///
+    /// See [`Executor::current_group`](compio_executor::Executor::current_group).
+    ///
+    /// **Unstable**: only available with `RUSTFLAGS="--cfg compio_sim"`, and
+    /// may change in any release.
+    #[cfg(compio_sim)]
+    #[cfg_attr(docsrs, doc(cfg(compio_sim)))]
+    pub fn current_group(&self) -> TaskGroup {
+        self.scheduler.executor.current_group()
+    }
+
+    /// Runs `f` with `group` as the [current group](Self::current_group), so
+    /// that the tasks it spawns, and in turn the tasks those spawn, join
+    /// `group`.
+    ///
+    /// ```
+    /// use compio_runtime::{Runtime, TaskGroup};
+    ///
+    /// let rt = Runtime::new().unwrap();
+    /// let group = rt.block_on(async {
+    ///     let rt = Runtime::current();
+    ///     rt.with_group(TaskGroup(1), || {
+    ///         compio_runtime::spawn(async { Runtime::current().current_group() })
+    ///     })
+    ///     .await
+    /// });
+    /// assert_eq!(group.unwrap(), TaskGroup(1));
+    /// ```
+    ///
+    /// **Unstable**: only available with `RUSTFLAGS="--cfg compio_sim"`, and
+    /// may change in any release.
+    #[cfg(compio_sim)]
+    #[cfg_attr(docsrs, doc(cfg(compio_sim)))]
+    pub fn with_group<R>(&self, group: TaskGroup, f: impl FnOnce() -> R) -> R {
+        self.scheduler.executor.with_group(group, f)
+    }
+
+    /// Cancels every task in `group`, and returns how many there are.
+    ///
+    /// Their futures are dropped before the runtime polls another task, and
+    /// their [`JoinHandle`]s return [`JoinError::Cancelled`]. See
+    /// [`Executor::cancel_group`](compio_executor::Executor::cancel_group).
+    ///
+    /// **Unstable**: only available with `RUSTFLAGS="--cfg compio_sim"`, and
+    /// may change in any release.
+    #[cfg(compio_sim)]
+    #[cfg_attr(docsrs, doc(cfg(compio_sim)))]
+    pub fn cancel_group(&self, group: TaskGroup) -> usize {
+        self.scheduler.executor.cancel_group(group)
     }
 
     /// Low level API to control the runtime.
@@ -647,6 +718,20 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Sets the [`Scheduler`] that decides the order in which runnable tasks
+    /// are polled. By default they are polled in FIFO order.
+    ///
+    /// The factory is called once for every runtime built.
+    ///
+    /// **Unstable**: only available with `RUSTFLAGS="--cfg compio_sim"`, and
+    /// may change in any release.
+    #[cfg(compio_sim)]
+    #[cfg_attr(docsrs, doc(cfg(compio_sim)))]
+    pub fn scheduler(&mut self, factory: SchedulerFactory) -> &mut Self {
+        self.executor_config.scheduler = Some(factory);
+        self
+    }
+
     /// Build [`Runtime`].
     pub fn build(&self) -> io::Result<Runtime> {
         let RuntimeBuilder {
@@ -662,10 +747,12 @@ impl RuntimeBuilder {
         let executor = Executor::with_config(ExecutorConfig {
             waker: Some(driver.waker()),
             timer: executor_config.timer.clone(),
+            #[cfg(compio_sim)]
+            scheduler: executor_config.scheduler.clone(),
             ..*executor_config
         });
         Ok(Runtime {
-            scheduler: Rc::new(Scheduler {
+            scheduler: Rc::new(Tasks {
                 executor,
                 deferred: RefCell::default(),
             }),

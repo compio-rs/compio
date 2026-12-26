@@ -24,8 +24,14 @@ use std::{
 use crate::queue::{TaskId, TaskQueue};
 
 pub mod console;
+#[cfg(compio_sim)]
+mod group;
+#[cfg(compio_sim)]
+mod hooks;
 mod join_handle;
 mod queue;
+#[cfg(compio_sim)]
+mod scheduler;
 mod task;
 mod util;
 mod waker;
@@ -35,7 +41,11 @@ use compio_send_wrapper::SendWrapper;
 pub use compio_task::{JoinError, ResumeUnwind};
 pub use console::SpawnMeta;
 use crossbeam_queue::SegQueue;
+#[cfg(compio_sim)]
+pub use group::TaskGroup;
 pub use join_handle::JoinHandle;
+#[cfg(compio_sim)]
+pub use scheduler::{Scheduler, SchedulerFactory, TaskKey};
 use util::panic_guard;
 
 cfg_select! {
@@ -120,6 +130,8 @@ pub struct Executor {
     poll_limit: Cell<u32>,
     tick_interval: Option<Duration>,
     timer: Timer,
+    #[cfg(compio_sim)]
+    hooks: hooks::Hooks,
 }
 
 /// Configuration for [`Executor`].
@@ -151,6 +163,17 @@ pub struct ExecutorConfig {
     /// This is useful for waking up drivers that switch to kernel state when
     /// idle.
     pub waker: Option<Waker>,
+
+    /// Decides the order in which runnable tasks are polled. Defaults to
+    /// `None`, which polls them in FIFO order.
+    ///
+    /// The factory is called once, when the executor is created.
+    ///
+    /// **Unstable**: only available with `RUSTFLAGS="--cfg compio_sim"`, and
+    /// may change in any release.
+    #[cfg(compio_sim)]
+    #[cfg_attr(docsrs, doc(cfg(compio_sim)))]
+    pub scheduler: Option<SchedulerFactory>,
 }
 
 impl Default for ExecutorConfig {
@@ -161,6 +184,8 @@ impl Default for ExecutorConfig {
             tick_interval: None,
             timer: Timer::System,
             waker: None,
+            #[cfg(compio_sim)]
+            scheduler: None,
         }
     }
 }
@@ -207,7 +232,15 @@ impl Executor {
             waker: config.waker,
             sync: SegQueue::new(),
             pending: AtomicUsize::new(0),
-            queue: SendWrapper::new(TaskQueue::new(config.local_queue_size)),
+            queue: SendWrapper::new({
+                #[allow(unused_mut)]
+                let mut queue = TaskQueue::new(config.local_queue_size);
+                #[cfg(compio_sim)]
+                if let Some(factory) = &config.scheduler {
+                    queue.set_scheduler(factory.build());
+                }
+                queue
+            }),
         }));
 
         let mut executor = Self {
@@ -216,6 +249,8 @@ impl Executor {
             poll_limit: Cell::default(),
             tick_interval: None,
             timer: config.timer,
+            #[cfg(compio_sim)]
+            hooks: hooks::Hooks::new(config.scheduler.is_some()),
         };
         executor.set_tick_interval(config.tick_interval);
         executor
@@ -253,7 +288,17 @@ impl Executor {
         let tracker = shared.queue.tracker();
         // SAFETY: The executor cannot be sent to another thread.
         let queue = unsafe { shared.queue.get_unchecked() };
+        #[cfg(not(compio_sim))]
         let task = queue.insert(self.ptr, tracker, fut, meta);
+        #[cfg(compio_sim)]
+        let task = queue.insert(
+            self.ptr,
+            tracker,
+            fut,
+            meta,
+            self.hooks.current_group.get(),
+            self.hooks.reaping.get(),
+        );
 
         JoinHandle::new(task)
     }
@@ -267,6 +312,10 @@ impl Executor {
     pub fn tick(&self) -> bool {
         let queue = self.queue();
         self.shared().drain_sync(|id| queue.make_hot(id));
+        #[cfg(compio_sim)]
+        if self.hooks.doomed.get() {
+            self.reap(queue);
+        }
 
         let limit = self.poll_limit.get();
         if let Some(target) = self.tick_interval {
@@ -274,7 +323,7 @@ impl Executor {
                 return false;
             }
             self.run_adaptive(queue, limit, target);
-        } else if Self::run(queue, limit) < limit {
+        } else if self.run(queue, limit) < limit {
             return false;
         }
 
@@ -290,7 +339,7 @@ impl Executor {
         let mut polls = 0;
         let elapsed = loop {
             let batch = (limit - polls).min(BATCH);
-            let ran = Self::run(queue, batch);
+            let ran = self.run(queue, batch);
             polls += ran;
             let elapsed = self.timer.now().saturating_duration_since(start);
             if ran < batch || polls == limit || elapsed >= target {
@@ -309,7 +358,11 @@ impl Executor {
         }
     }
 
-    fn run(queue: &TaskQueue, limit: u32) -> u32 {
+    fn run(&self, queue: &TaskQueue, limit: u32) -> u32 {
+        #[cfg(compio_sim)]
+        if self.hooks.on.get() {
+            return self.run_hooked(queue, limit);
+        }
         for polls in 0..limit {
             let Some((id, task)) = queue.pop_hot() else {
                 return polls;
@@ -319,6 +372,12 @@ impl Executor {
             // tasks are removed from the queue before they can be run again.
             let res = unsafe { task.run() };
 
+            #[cfg(compio_sim)]
+            if self.hooks.on.get() {
+                // The poll turned a hook on, and may have cancelled this task.
+                self.finish(queue, id, task, res.is_ready());
+                return polls + 1 + self.run_hooked(queue, limit - polls - 1);
+            }
             if res.is_ready() {
                 // SAFETY: The owning executor removes this task after its
                 // final poll and never calls `Task::drop` on it again.
@@ -335,6 +394,10 @@ impl Executor {
     /// Check if there's still scheduled task that needs to be ran.
     #[doc(hidden)]
     pub fn has_task(&self) -> bool {
+        #[cfg(compio_sim)]
+        if self.hooks.doomed.get() {
+            return true;
+        }
         self.queue().has_hot()
     }
 
