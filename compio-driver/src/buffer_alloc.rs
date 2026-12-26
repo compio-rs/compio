@@ -1,12 +1,15 @@
 use std::{
+    alloc::{self, Layout},
     mem::MaybeUninit,
-    ptr::{self, NonNull},
+    ptr::NonNull,
 };
 
 /// Trait used to allocate buffers for compio-driver's buffer pool.
 ///
-/// Default implementation is [`BoxAllocator`], which uses [`Box`] to allocate
-/// and deallocate each buffer.
+/// Default implementation is [`BoxAllocator`].
+///
+/// Messages received by `RecvMsgMulti` put ancillary data at a fixed offset of
+/// a buffer, so a pool used for them needs buffers aligned to at least 8 bytes.
 pub trait BufferAllocator {
     /// Allocate a chunk of memory with `len`.
     fn allocate(len: u32) -> NonNull<MaybeUninit<u8>>;
@@ -19,21 +22,27 @@ pub trait BufferAllocator {
     unsafe fn deallocate(ptr: NonNull<MaybeUninit<u8>>, len: u32);
 }
 
-/// Default implementation of [`BufferAllocator`].
+/// Default implementation of [`BufferAllocator`], with the global allocator
+/// and 16-byte alignment.
 pub struct BoxAllocator;
 
-// Default implementation of [`BufferAllocator`]
+impl BoxAllocator {
+    fn layout(len: u32) -> Layout {
+        Layout::from_size_align(len.max(1) as usize, 16).expect("buffer layout is valid")
+    }
+}
+
 impl BufferAllocator for BoxAllocator {
     fn allocate(len: u32) -> NonNull<MaybeUninit<u8>> {
-        let ptr = Box::into_raw(Box::<[u8]>::new_uninit_slice(len as usize)).cast();
-        // SAFETY: Creating `NonNull` from `Box`
-        unsafe { NonNull::new_unchecked(ptr) }
+        let layout = Self::layout(len);
+        // SAFETY: The layout has a nonzero size.
+        let ptr = unsafe { alloc::alloc(layout) };
+        NonNull::new(ptr.cast()).unwrap_or_else(|| alloc::handle_alloc_error(layout))
     }
 
     unsafe fn deallocate(ptr: NonNull<MaybeUninit<u8>>, len: u32) {
-        let ptr = ptr::slice_from_raw_parts_mut(ptr.as_ptr(), len as usize);
         // SAFETY: Caller guarantees the pointer was allocated by us with `len`
-        _ = unsafe { Box::from_raw(ptr) };
+        unsafe { alloc::dealloc(ptr.as_ptr().cast(), Self::layout(len)) }
     }
 }
 

@@ -456,7 +456,8 @@ impl AsyncReadAncillaryMulti for UnixStream {
         &mut self,
         control_len: usize,
     ) -> impl Stream<Item = io::Result<Self::Return>> {
-        self.inner.recv_msg_multi(control_len, RecvFlags::empty())
+        self.inner
+            .recv_msg_multi(control_len, RecvFlags::empty(), 1)
     }
 }
 
@@ -468,7 +469,8 @@ impl AsyncReadAncillaryMulti for &UnixStream {
         &mut self,
         control_len: usize,
     ) -> impl Stream<Item = io::Result<Self::Return>> {
-        self.inner.recv_msg_multi(control_len, RecvFlags::empty())
+        self.inner
+            .recv_msg_multi(control_len, RecvFlags::empty(), 1)
     }
 }
 

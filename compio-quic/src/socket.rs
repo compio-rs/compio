@@ -3,7 +3,6 @@
 //!
 //! Differences from [`quinn-udp`]:
 //! - [quinn-rs/quinn#1516] is not implemented
-//! - `recvmmsg` is not available
 //!
 //! [`quinn-udp`]: https://docs.rs/quinn-udp
 //! [quinn-rs/quinn#1516]: https://github.com/quinn-rs/quinn/pull/1516
@@ -15,9 +14,11 @@ use std::{
     sync::atomic::Ordering,
 };
 
-use compio_buf::{BufResult, IntoInner, IoBuf, IoBufExt, IoBufMut, buf_try};
+use compio_buf::{BufResult, IntoInner, IoBuf, IoBufExt};
 use compio_io::ancillary::{AncillaryBuf, AncillaryIter, CodecError, ReturnFlags};
-use compio_net::{UdpSocket, gro_segment_size, push_gso_segment_size};
+use compio_net::{RecvMsgMultiResult, UdpSocket, gro_segment_size, push_gso_segment_size};
+use compio_runtime::{BufferPool, StreamExt as _};
+use futures_util::Stream;
 use quinn_proto::{EcnCodepoint, Transmit};
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock;
@@ -244,14 +245,40 @@ impl Socket {
         }
     }
 
-    pub async fn recv<T: IoBufMut>(&self, buffer: T) -> BufResult<Option<RecvMeta>, T> {
-        let control = AncillaryBuf::<CMSG_LEN>::new();
+    /// Receive messages into `pool`, see [`Self::message_meta`].
+    pub fn recv_multi(
+        &self,
+        pool: BufferPool,
+    ) -> impl Stream<Item = io::Result<RecvMsgMultiResult>> + use<'_> {
+        self.inner.recv_msg_multi(CMSG_LEN).with_buffer_pool(pool)
+    }
 
-        let BufResult(res, (buffer, control)) = self.inner.recv_msg(buffer, control).await;
-        let ((len, _, remote, flags), buffer) = buf_try!(res, buffer);
-        // Truncated by a too small `buffer`; drop it.
+    /// The pool buffer length to receive up to `payload_len` bytes at once.
+    pub fn message_len(payload_len: usize) -> usize {
+        RecvMsgMultiResult::buffer_len(CMSG_LEN, payload_len)
+    }
+
+    pub fn message_meta(msg: &RecvMsgMultiResult) -> io::Result<Option<RecvMeta>> {
+        let remote = msg
+            .addr()
+            .and_then(|addr| addr.as_socket())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no source address"))?;
+        // SAFETY: The ancillary data is what the receive filled.
+        unsafe { Self::meta(remote, msg.data().len(), msg.flags(), msg.ancillary()) }
+    }
+
+    /// # Safety
+    ///
+    /// `control` must contain valid control messages.
+    unsafe fn meta(
+        remote: SocketAddr,
+        len: usize,
+        flags: ReturnFlags,
+        control: &[u8],
+    ) -> io::Result<Option<RecvMeta>> {
+        // Truncated by a too small buffer; drop it.
         if flags.contains(ReturnFlags::TRUNC) {
-            return BufResult(Ok(None), buffer);
+            return Ok(None);
         }
 
         let mut ecn_bits = 0u8;
@@ -260,7 +287,7 @@ impl Socket {
 
         let res = (|| {
             // SAFETY: `control` contains valid data
-            for cmsg in unsafe { AncillaryIter::new(&control) } {
+            for cmsg in unsafe { AncillaryIter::new(control) } {
                 match (cmsg.level(), cmsg.ty()) {
                     // ECN
                     #[cfg(unix)]
@@ -316,30 +343,26 @@ impl Socket {
                 }
             }
             // GRO
-            // SAFETY: `control` is exactly the buffer `recv_msg` filled.
-            if let Some(gro_stride) = unsafe { gro_segment_size(&control) }? {
+            // SAFETY: `control` is what the receive filled.
+            if let Some(gro_stride) = unsafe { gro_segment_size(control) }? {
                 stride = gro_stride;
             }
             Ok::<(), CodecError>(())
         })();
-        let ((), buffer) = buf_try!(BufResult(
-            res.map_err(|e| match e {
-                CodecError::BufferTooSmall => {
-                    io::Error::new(io::ErrorKind::InvalidData, "cmsg_len is too small")
-                }
-                CodecError::Other(e) => io::Error::other(e),
-            }),
-            buffer
-        ));
+        res.map_err(|e| match e {
+            CodecError::BufferTooSmall => {
+                io::Error::new(io::ErrorKind::InvalidData, "cmsg_len is too small")
+            }
+            CodecError::Other(e) => io::Error::other(e),
+        })?;
 
-        let meta = RecvMeta {
+        Ok(Some(RecvMeta {
             remote,
             len,
             stride,
             ecn: EcnCodepoint::from_bits(ecn_bits),
             local_ip,
-        };
-        BufResult(Ok(Some(meta)), buffer)
+        }))
     }
 
     fn construct_control_message(
@@ -498,9 +521,20 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use compio_driver::AsRawFd;
+    use futures_util::StreamExt;
     use socket2::{Domain, Protocol, Socket as Socket2, Type};
 
     use super::*;
+
+    fn pool(payload_len: usize) -> BufferPool {
+        compio_runtime::Runtime::current()
+            .create_buffer_pool(
+                compio_runtime::BufferPoolBuilder::new()
+                    .count(64)
+                    .buffer_len(Socket::message_len(payload_len)),
+            )
+            .unwrap()
+    }
 
     async fn test_send_recv<T: IoBuf>(
         passive: Socket,
@@ -516,12 +550,12 @@ mod tests {
         let segment_size = transmit.segment_size.unwrap_or(transmit.size);
         let expected_datagrams = transmit.size / segment_size;
         let mut datagrams = 0;
+        let pool = pool(u16::MAX as usize);
+        let mut recv = std::pin::pin!(passive.recv_multi(pool));
         while datagrams < expected_datagrams {
-            let (meta, buf) = passive
-                .recv(Vec::with_capacity(u16::MAX as usize))
-                .await
-                .unwrap();
-            let meta = meta.unwrap();
+            let msg = recv.next().await.unwrap().unwrap();
+            let meta = Socket::message_meta(&msg).unwrap().unwrap();
+            let buf = msg.data();
             let segments = meta.len / meta.stride;
             for i in 0..segments {
                 assert_eq!(
@@ -707,12 +741,13 @@ mod tests {
             active.send(content, &transmit).await;
         }
 
-        let (meta, _) = passive.recv(Vec::with_capacity(8)).await.unwrap();
-        assert!(meta.is_none());
+        let mut recv = std::pin::pin!(passive.recv_multi(pool(8)));
+        let msg = recv.next().await.unwrap().unwrap();
+        assert!(Socket::message_meta(&msg).unwrap().is_none());
 
-        let (meta, buf) = passive.recv(Vec::with_capacity(8)).await.unwrap();
-        let meta = meta.unwrap();
-        assert_eq!(&buf[..meta.len], b"ok");
+        let msg = recv.next().await.unwrap().unwrap();
+        let meta = Socket::message_meta(&msg).unwrap().unwrap();
+        assert_eq!(&msg.data()[..meta.len], b"ok");
         assert_eq!(meta.remote, active.local_addr().unwrap());
     }
 }

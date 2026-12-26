@@ -1,21 +1,20 @@
 //! `IORING_CQE_F_BUF_MORE` reaches the op through `Extra`.
 //!
 //! The test registers a provided buffer ring of its own: the driver's buffer
-//! pool refuses `IOU_PBUF_RING_INC`.
+//! pool never registers with `IOU_PBUF_RING_INC`.
 
 #![cfg(io_uring)]
 
 use std::{
     io::{self, Write},
     mem::size_of,
-    num::NonZeroU16,
     os::{fd::RawFd, unix::net::UnixStream},
     ptr::{self, NonNull},
     sync::atomic::{AtomicU16, Ordering},
 };
 
 use compio_buf::BufResult;
-use compio_driver::{AsRawFd, Extra, IourOpCode, OpEntry, Proactor, ProactorBuilder, PushEntry};
+use compio_driver::{AsRawFd, Extra, IourOpCode, OpEntry, Proactor, PushEntry};
 use io_uring::{
     opcode,
     squeue::Flags,
@@ -225,19 +224,4 @@ fn buffer_more_whole() {
     if let Some(more) = recv_buffer_more(0, b"hello") {
         assert!(!more);
     }
-}
-
-#[test]
-fn buffer_pool_refuses_incremental() {
-    let mut driver = ProactorBuilder::new()
-        .buffer_pool_size(NonZeroU16::new(1).unwrap())
-        .buffer_pool_flag(IOU_PBUF_RING_INC as _)
-        .build()
-        .unwrap();
-    if !driver.driver_type().is_iouring() {
-        eprintln!("the driver is not io_uring, skipping test");
-        return;
-    }
-    let err = driver.buffer_pool().unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
 }

@@ -6,49 +6,14 @@ use std::{
     marker::PhantomData,
     pin::Pin,
     rc::Rc,
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
 };
 
 use compio_buf::BufResult;
 use compio_driver::{Extra, Key, OpCode, Proactor, PushEntry};
 use futures_util::future::FusedFuture;
 
-use crate::{
-    CancelToken,
-    future::{poll_task, poll_task_with_extra, submit_raw},
-    waker::{get_ext, get_waker},
-};
-
-pub(crate) trait ContextExt {
-    /// Remove all wrapped [`ExtWaker`] and return the underlying waker.
-    ///
-    /// This is the same as calling [`Context::waker`] if the waker was never
-    /// wrapped.
-    fn get_waker(&self) -> &Waker;
-
-    /// Get the cancel token
-    fn get_cancel(&mut self) -> Option<&CancelToken>;
-
-    /// Set the ext data associated with the waker to an [`Extra`].
-    fn as_extra(&mut self, default: impl FnOnce() -> Extra) -> Option<Extra>;
-}
-
-impl ContextExt for Context<'_> {
-    fn get_waker(&self) -> &Waker {
-        get_waker(self.waker())
-    }
-
-    fn get_cancel(&mut self) -> Option<&CancelToken> {
-        get_ext(self.waker())?.get_cancel()
-    }
-
-    fn as_extra(&mut self, default: impl FnOnce() -> Extra) -> Option<Extra> {
-        let ext = get_ext(self.waker())?;
-        let mut extra = default();
-        ext.set_extra(&mut extra);
-        Some(extra)
-    }
-}
+use crate::future::{Ext, poll_task, poll_task_with_extra, submit_raw};
 
 pin_project_lite::pin_project! {
     /// Returned [`Future`] for [`Runtime::submit`].
@@ -133,7 +98,7 @@ impl<T: OpCode + 'static> Future for Submit<T, ()> {
         loop {
             match this.state.take().expect("Cannot poll after ready") {
                 State::Submitted { key, .. } => {
-                    let entry = poll_task(&mut this.driver.borrow_mut(), cx.get_waker(), key);
+                    let entry = poll_task(&mut this.driver.borrow_mut(), cx.waker(), key);
                     match entry {
                         PushEntry::Pending(key) => {
                             *this.state = Some(State::submitted(key));
@@ -143,16 +108,14 @@ impl<T: OpCode + 'static> Future for Submit<T, ()> {
                     }
                 }
                 State::Idle { op } => {
-                    let extra = cx.as_extra(|| this.driver.borrow().default_extra());
+                    let extra = Ext::with(|ext| ext.extra(|| this.driver.borrow().default_extra()));
                     let entry = submit_raw(&mut this.driver.borrow_mut(), op, extra);
                     match entry {
                         PushEntry::Pending(key) => {
                             // TODO: Should we register it only the first time
                             // or every time it's
                             // being polled?
-                            if let Some(cancel) = cx.get_cancel() {
-                                cancel.register(&key);
-                            };
+                            Ext::with(|ext| ext.register_cancel(&key));
 
                             *this.state = Some(State::submitted(key))
                         }
@@ -176,7 +139,7 @@ impl<T: OpCode + 'static> Future for Submit<T, Extra> {
             match this.state.take().expect("Cannot poll after ready") {
                 State::Submitted { key, .. } => {
                     let entry =
-                        poll_task_with_extra(&mut this.driver.borrow_mut(), cx.get_waker(), key);
+                        poll_task_with_extra(&mut this.driver.borrow_mut(), cx.waker(), key);
                     match entry {
                         PushEntry::Pending(key) => {
                             *this.state = Some(State::submitted(key));
@@ -186,13 +149,11 @@ impl<T: OpCode + 'static> Future for Submit<T, Extra> {
                     }
                 }
                 State::Idle { op } => {
-                    let extra = cx.as_extra(|| this.driver.borrow().default_extra());
+                    let extra = Ext::with(|ext| ext.extra(|| this.driver.borrow().default_extra()));
                     let entry = submit_raw(&mut this.driver.borrow_mut(), op, extra);
                     match entry {
                         PushEntry::Pending(key) => {
-                            if let Some(cancel) = cx.get_cancel() {
-                                cancel.register(&key);
-                            }
+                            Ext::with(|ext| ext.register_cancel(&key));
 
                             *this.state = Some(State::submitted(key))
                         }

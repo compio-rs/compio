@@ -236,6 +236,9 @@ pub trait AsyncReadAncillaryMulti {
     type Return;
 
     /// Read data and ancillary data into multiple managed buffers.
+    ///
+    /// With an io-uring buffer ring the kernel may read ahead into buffers that
+    /// are dropped with the stream, so keep one stream to read continuously.
     fn read_multi_with_ancillary(
         &mut self,
         control_len: usize,

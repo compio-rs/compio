@@ -323,3 +323,30 @@ async fn cancel_token_clone() {
     assert!(cancel_token.is_cancelled());
     assert!(cloned_token.is_cancelled());
 }
+
+#[compio_macros::test]
+async fn cancel_token_scope() {
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+
+    let token = CancelToken::new();
+
+    // A sub-executor polls with its own waker, which must not hide the token.
+    let mut futures = FuturesUnordered::new();
+    futures.push(CancelToken::current());
+    let current = futures.next().with_cancel(token.clone()).await.unwrap();
+    assert_eq!(current, Some(token.clone()));
+
+    // Tasks run from inside the scope, and nested runtimes, do not inherit it.
+    let (spawned, nested) = async {
+        let task = compio_runtime::spawn(CancelToken::current());
+        compio_runtime::Runtime::with_current(|rt| rt.run());
+        let nested = compio_runtime::Runtime::new()
+            .unwrap()
+            .block_on(CancelToken::current());
+        (task.await.unwrap(), nested)
+    }
+    .with_cancel(token)
+    .await;
+    assert_eq!(spawned, None);
+    assert_eq!(nested, None);
+}

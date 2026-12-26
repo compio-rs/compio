@@ -25,7 +25,6 @@ mod affinity;
 mod attacher;
 mod cancel;
 mod future;
-mod waker;
 
 pub mod fd;
 
@@ -46,7 +45,9 @@ use std::{
 };
 
 use compio_driver::{AsRawFd, DriverType, OpCode, Proactor, ProactorBuilder, RawFd};
-pub use compio_driver::{BufferPool, ErrorExt, FixedBuf, FixedPool, FixedPoolBuilder, FixedRef};
+pub use compio_driver::{
+    BufferPool, BufferPoolBuilder, ErrorExt, FixedBuf, FixedPool, FixedPoolBuilder, FixedRef,
+};
 pub use compio_executor::{Clock, JoinError, JoinHandle, ResumeUnwind, SpawnMeta, Timer, console};
 use compio_executor::{Executor, ExecutorConfig};
 use compio_log::{debug, instrument};
@@ -182,8 +183,11 @@ impl Runtime {
 
     /// Set this runtime as current runtime, and perform a function in the
     /// current scope.
+    ///
+    /// Data set by [`FutureExt`] and [`StreamExt`] combinators outside are not
+    /// visible inside.
     pub fn enter<T, F: FnOnce() -> T>(&self, f: F) -> T {
-        CURRENT_RUNTIME.set(self, f)
+        CURRENT_RUNTIME.set(self, || Ext::isolate(f))
     }
 
     /// Low level API to control the runtime.
@@ -192,7 +196,7 @@ impl Runtime {
     ///
     /// The return value indicates whether there are still tasks in the queue.
     pub fn run(&self) -> bool {
-        self.scheduler.executor.tick()
+        Ext::isolate(|| self.scheduler.executor.tick())
     }
 
     /// Low level API to control the runtime.
@@ -420,12 +424,46 @@ impl Runtime {
         self.scheduler.wake_deferred();
     }
 
-    /// Get buffer pool of the runtime.
+    /// Get the default buffer pool of the runtime.
     ///
     /// This will lazily initialize the pool at the first time it's accessed,
     /// and future access to the pool will be cheap and infallible.
     pub fn buffer_pool(&self) -> io::Result<BufferPool> {
         self.driver.borrow_mut().buffer_pool()
+    }
+
+    /// Get the buffer pool for managed operations: the one set by the
+    /// innermost [`FutureExt::with_buffer_pool`] or
+    /// [`StreamExt::with_buffer_pool`] being polled, or the default one.
+    ///
+    /// Call it while the operation is being polled, when the pool set around
+    /// it is visible.
+    pub fn current_buffer_pool(&self) -> io::Result<BufferPool> {
+        match Ext::with(|ext| ext.buffer_pool().cloned()) {
+            Some(pool) if self.driver.borrow().owns_buffer_pool(&pool) => Ok(pool),
+            Some(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "The selected buffer pool is released or belongs to another runtime.",
+            )),
+            None => self.buffer_pool(),
+        }
+    }
+
+    /// Create a buffer pool owned by this runtime until
+    /// [`Self::release_buffer_pool`] or shutdown. Select it for operations with
+    /// [`FutureExt::with_buffer_pool`] or [`StreamExt::with_buffer_pool`].
+    ///
+    /// See [`Proactor::create_buffer_pool`].
+    pub fn create_buffer_pool(&self, builder: &BufferPoolBuilder) -> io::Result<BufferPool> {
+        self.driver.borrow_mut().create_buffer_pool(builder)
+    }
+
+    /// Release a buffer pool created by [`Self::create_buffer_pool`].
+    ///
+    /// Operations can no longer use it, and multishot operations on it end
+    /// with an error. See [`Proactor::release_buffer_pool`].
+    pub fn release_buffer_pool(&self, pool: &BufferPool) -> io::Result<()> {
+        self.driver.borrow_mut().release_buffer_pool(pool)
     }
 
     /// Transfer a fixed buffer pool to this runtime until shutdown.

@@ -27,7 +27,7 @@ use windows_sys::Win32::{
     System::{IO::OVERLAPPED, Threading::CreateEventW},
 };
 
-use crate::Submit;
+use crate::{Submit, future::Ext};
 
 pub struct PollFd<T: AsFd> {
     inner: SharedFd<T>,
@@ -102,7 +102,12 @@ impl<T: AsFd + 'static> PollFd<T> {
                         read_waker.as_ref(),
                         write_waker.as_ref(),
                     ]);
-                    match waker.with(|waker| Pin::new(f).poll(&mut Context::from_waker(waker))) {
+                    // The wait is shared by all interests, so no caller's token
+                    // or personality may own it.
+                    let res = Ext::isolate(|| {
+                        waker.with(|waker| Pin::new(f).poll(&mut Context::from_waker(waker)))
+                    });
+                    match res {
                         Poll::Ready(BufResult(Ok(_), op)) => {
                             submit.take();
                             let events = op.into_inner();
@@ -117,7 +122,10 @@ impl<T: AsFd + 'static> PollFd<T> {
                                 }
                             }
                         }
-                        Poll::Ready(BufResult(Err(e), _)) => break Poll::Ready(Err(e)),
+                        Poll::Ready(BufResult(Err(e), _)) => {
+                            submit.take();
+                            break Poll::Ready(Err(e));
+                        }
                         Poll::Pending => break Poll::Pending,
                     }
                 }

@@ -13,7 +13,7 @@ use compio_buf::{
 #[cfg(windows)]
 use compio_driver::op::Disconnect;
 #[cfg(unix)]
-use compio_driver::op::{Bind, CreateSocket, Listen, ShutdownSocket};
+use compio_driver::op::{Bind, CreateSocket, Listen, ShutdownSocket, recv_msg_batch};
 use compio_driver::{
     AsFd, AsRawFd, BorrowedFd, BufferRef, OpCode, RawFd, ResultTakeBuffer, SharedFd, TakeBuffer,
     ToSharedFd,
@@ -301,7 +301,7 @@ impl Socket {
     ) -> io::Result<Option<BufferRef>> {
         let fd = self.to_shared_fd();
         let (res, extra) = Runtime::with_current(|rt| {
-            let buffer_pool = rt.buffer_pool()?;
+            let buffer_pool = rt.current_buffer_pool()?;
             let op = RecvManaged::new(fd, &buffer_pool, len, flags)?;
             io::Result::Ok(rt.submit(op).with_extra())
         })?
@@ -318,11 +318,14 @@ impl Socket {
         flags: RecvFlags,
     ) -> impl Stream<Item = io::Result<BufferRef>> {
         let fd = self.to_shared_fd();
-        let rt = Runtime::current();
+        // The runtime is looked up when polled: a `Runtime` held by a task
+        // stops the runtime from dropping its tasks.
         SubmitMultiStream::new(move || {
-            let buffer_pool = rt.buffer_pool()?;
-            let op = RecvMulti::new(fd.clone(), &buffer_pool, len, flags)?;
-            Ok(rt.submit_multi(op).into_managed(buffer_pool))
+            Runtime::with_current(|rt| {
+                let buffer_pool = rt.current_buffer_pool()?;
+                let op = RecvMulti::new(fd.clone(), &buffer_pool, len, flags)?;
+                Ok(rt.submit_multi(op).into_managed(buffer_pool))
+            })
         })
     }
 
@@ -391,7 +394,7 @@ impl Socket {
     ) -> io::Result<Option<(BufferRef, Option<SockAddr>)>> {
         let fd = self.to_shared_fd();
         let (inner, extra) = Runtime::with_current(|rt| {
-            let buffer_pool = rt.buffer_pool()?;
+            let buffer_pool = rt.current_buffer_pool()?;
             let op = RecvFromManaged::new(fd, &buffer_pool, len, flags)?;
             io::Result::Ok(rt.submit(op).with_extra())
         })?
@@ -418,11 +421,13 @@ impl Socket {
         flags: RecvFlags,
     ) -> impl Stream<Item = io::Result<RecvFromMultiResult>> {
         let fd = self.to_shared_fd();
-        let rt = Runtime::current();
+        // See `recv_multi`.
         SubmitMultiStream::new(move || {
-            let buffer_pool = rt.buffer_pool()?;
-            let op = RecvFromMulti::new(fd.clone(), &buffer_pool, flags)?;
-            Ok(rt.submit_multi(op).into_managed(buffer_pool))
+            Runtime::with_current(|rt| {
+                let buffer_pool = rt.current_buffer_pool()?;
+                let op = RecvFromMulti::new(fd.clone(), &buffer_pool, flags)?;
+                Ok(rt.submit_multi(op).into_managed(buffer_pool))
+            })
         })
     }
 
@@ -459,7 +464,7 @@ impl Socket {
     ) -> io::Result<Option<(BufferRef, C, Option<SockAddr>, ReturnFlags)>> {
         let fd = self.to_shared_fd();
         let (inner, extra) = Runtime::with_current(|rt| {
-            let buffer_pool = rt.buffer_pool()?;
+            let buffer_pool = rt.current_buffer_pool()?;
             let op = RecvMsgManaged::new(fd, &buffer_pool, len, control, flags)?;
             io::Result::Ok(rt.submit(op).with_extra())
         })?
@@ -482,21 +487,58 @@ impl Socket {
         Ok(Some((buf, control, addr, flags)))
     }
 
+    /// Receive messages as a stream, up to `max_batch` at once into a
+    /// user-space pool. Messages received but not yet yielded are dropped
+    /// with the stream, so stream sockets keep `max_batch` at 1.
     pub fn recv_msg_multi(
         &self,
         control_len: usize,
         flags: RecvFlags,
+        max_batch: usize,
     ) -> impl Stream<Item = io::Result<RecvMsgMultiResult>> {
         let fd = self.to_shared_fd();
-        let rt = Runtime::current();
-        SubmitMultiStream::new(move || {
-            let buffer_pool = rt.buffer_pool()?;
-            let op = RecvMsgMulti::new(fd.clone(), &buffer_pool, control_len, flags)?;
-            io::Result::Ok(
-                rt.submit_multi(op)
-                    .into_managed_with(buffer_pool, control_len),
-            )
-        })
+        // See `recv_multi`.
+        let submit = {
+            let fd = fd.clone();
+            move || {
+                let fd = fd.clone();
+                SubmitMultiStream::new(move || {
+                    Runtime::with_current(|rt| {
+                        let buffer_pool = rt.current_buffer_pool()?;
+                        let op = RecvMsgMulti::new(fd.clone(), &buffer_pool, control_len, flags)?;
+                        io::Result::Ok(
+                            rt.submit_multi(op)
+                                .into_managed_with(buffer_pool, control_len),
+                        )
+                    })
+                })
+            }
+        };
+        #[cfg(windows)]
+        {
+            _ = max_batch;
+            submit()
+        }
+        // A pool popped in user space receives batches when the socket is
+        // ready; one in a buffer ring lets the kernel select with multishot.
+        #[cfg(unix)]
+        {
+            let batch = move || {
+                Runtime::with_current(|rt| {
+                    let pool = rt.current_buffer_pool()?;
+                    io::Result::Ok(
+                        rt.recv_batch(fd.clone(), pool, move |fd, pool, max, ready| {
+                            recv_msg_batch(fd, pool, control_len, flags, max.min(max_batch), ready)
+                        }),
+                    )
+                })
+            };
+            RecvMsgMultiStream {
+                batch,
+                submit,
+                stream: None,
+            }
+        }
     }
 
     pub async fn send_to<T: IoBuf>(
@@ -819,4 +861,55 @@ async fn submit_zerocopy<T: OpCode + IntoInner + 'static>(op: T) -> BufResult<us
     let fut = Zerocopy::new(stream);
 
     BufResult(res, fut)
+}
+
+/// The receive stream of [`Socket::recv_msg_multi`] on Unix: batches into a
+/// user-space pool, or multishot into a buffer ring once the pool reports it
+/// cannot be popped.
+#[cfg(unix)]
+struct RecvMsgMultiStream<FA, A, FB, B> {
+    batch: FA,
+    submit: FB,
+    stream: Option<Pin<Box<futures_util::future::Either<A, B>>>>,
+}
+
+#[cfg(unix)]
+impl<FA, A, FB, B> Stream for RecvMsgMultiStream<FA, A, FB, B>
+where
+    FA: FnMut() -> io::Result<A> + Unpin,
+    FB: FnMut() -> B + Unpin,
+    A: Stream<Item = io::Result<RecvMsgMultiResult>>,
+    B: Stream<Item = io::Result<RecvMsgMultiResult>>,
+{
+    type Item = io::Result<RecvMsgMultiResult>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        use futures_util::future::Either;
+
+        let this = self.get_mut();
+        loop {
+            let current = match &mut this.stream {
+                Some(stream) => stream,
+                None => match (this.batch)() {
+                    Ok(stream) => this.stream.insert(Box::pin(Either::Left(stream))),
+                    Err(e) => return Poll::Ready(Some(Err(e))),
+                },
+            };
+            let item = std::task::ready!(current.as_mut().poll_next(cx));
+            if let Some(Err(e)) = &item
+                && e.kind() == io::ErrorKind::Unsupported
+                && matches!(current.as_ref().get_ref(), Either::Left(_))
+            {
+                *current = Box::pin(Either::Right((this.submit)()));
+                continue;
+            }
+            return Poll::Ready(item);
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.stream
+            .as_ref()
+            .map_or((0, None), |stream| stream.size_hint())
+    }
 }

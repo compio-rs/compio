@@ -516,6 +516,11 @@ unsafe impl<T: IoVectoredBufMut, C: IoBufMut, S: AsSocketState> OpCode for RecvM
         ctrl.msg.lpBuffers = ctrl.slices.as_mut_ptr() as _;
         ctrl.msg.dwBufferCount = ctrl.slices.len() as _;
         ctrl.msg.Control = self.control.sys_slice_mut().into_inner();
+        // `WSARecvMsg` fails with `WSAEFAULT` on an empty control buffer that
+        // is not null.
+        if ctrl.msg.Control.len == 0 {
+            ctrl.msg.Control.buf = std::ptr::null_mut();
+        }
     }
 
     unsafe fn operate(

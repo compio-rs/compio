@@ -1,14 +1,20 @@
 use crate::sys::prelude::*;
 
+#[cfg(unix)]
+mod batch;
+mod recv_msg;
+
+#[cfg(unix)]
+pub use batch::recv_msg_batch;
+
 cfg_select! {
-    fusion => {
+    io_uring => {
         mod iour;
+        mod iour_fallback;
+        #[cfg(fusion)]
         mod poll;
         mod fallback;
-        mod_use![fusion];
-    }
-    io_uring => {
-        mod_use![iour];
+        mod_use![dispatch];
     }
     polling => {
         mod poll;

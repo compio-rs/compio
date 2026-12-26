@@ -26,6 +26,7 @@ mod unix;
 /// Providing functionalities to wait for readiness.
 #[deprecated(since = "0.12.0", note = "Use `compio::runtime::fd::PollFd` instead")]
 pub type PollFd<T> = compio_runtime::fd::PollFd<T>;
+pub use compio_driver::op::{RecvFromMultiResult, RecvMsgMultiResult};
 pub(crate) use incoming::*;
 pub use offload::{gro_segment_size, push_gso_segment_size};
 pub use resolve::ToSocketAddrsAsync;

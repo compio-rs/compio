@@ -1,20 +1,21 @@
 use std::{
     collections::VecDeque,
     io,
-    mem::{ManuallyDrop, size_of},
+    mem::ManuallyDrop,
     os::fd::{AsFd, AsRawFd},
     ptr::{self, drop_in_place},
 };
 
-use compio_buf::{BufResult, IntoInner, IoBuf, IoBufMut, SetLenExt};
+use compio_buf::{BufResult, IntoInner, IoBufMut, SetLenExt};
 use io_uring::{opcode, squeue::Flags, types::Fd};
-use linux_raw_sys::io_uring::IORING_RECV_MULTISHOT;
 use rustix::net::{RecvFlags, ReturnFlags};
 use socket2::{SockAddr, SockAddrStorage, socklen_t};
 
+pub use super::recv_msg::RecvMsgMultiResult;
+use super::recv_msg::NAME_LEN;
 use crate::{
-    AsSocketState, BufferPool, BufferRef, Extra, IourOpCode as OpCode, OpEntry, is_op_supported,
-    op::TakeBuffer, sys::pal::set_poll_first,
+    AsSocketState, BufferPool, BufferRef, Extra, IourOpCode as OpCode, OpEntry,
+    buffer_pool::BufferPoolLease, op::TakeBuffer, sys::pal::set_poll_first,
 };
 
 /// Read a file at specified position into specified buffer.
@@ -23,21 +24,22 @@ pub struct ReadManagedAt<S> {
     pub(crate) offset: u64,
     buffer_group: u16,
     len: u32,
-    buffer_pool: BufferPool,
+    buffer_pool: BufferPoolLease,
     buffer: Option<BufferRef>,
 }
 
 impl<S> ReadManagedAt<S> {
     /// Create [`ReadManagedAt`].
     pub fn new(fd: S, offset: u64, buffer_pool: &BufferPool, len: usize) -> io::Result<Self> {
+        let buffer_pool = buffer_pool.lease()?;
         Ok(Self {
             fd,
             offset,
-            buffer_group: buffer_pool.buffer_group()?,
+            buffer_group: buffer_pool.buffer_group(),
             len: len.try_into().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "required length too long")
             })?,
-            buffer_pool: buffer_pool.clone(),
+            buffer_pool,
             buffer: None,
         })
     }
@@ -64,7 +66,6 @@ unsafe impl<S: AsFd> OpCode for ReadManagedAt<S> {
         let buffer = self
             .buffer_pool
             .take(buffer_id)
-            .expect("Driver should be alive")
             .expect("Buffer should not be in use");
         self.buffer.replace(buffer);
     }
@@ -83,20 +84,21 @@ pub struct ReadManaged<S> {
     fd: S,
     len: u32,
     buffer_group: u16,
-    buffer_pool: BufferPool,
+    buffer_pool: BufferPoolLease,
     buffer: Option<BufferRef>,
 }
 
 impl<S> ReadManaged<S> {
     /// Create [`ReadManaged`].
     pub fn new(fd: S, pool: &BufferPool, len: usize) -> io::Result<Self> {
+        let buffer_pool = pool.lease()?;
         Ok(Self {
             fd,
-            buffer_group: pool.buffer_group()?,
+            buffer_group: buffer_pool.buffer_group(),
             len: len.try_into().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "required length too long")
             })?,
-            buffer_pool: pool.clone(),
+            buffer_pool,
             buffer: None,
         })
     }
@@ -122,7 +124,6 @@ unsafe impl<S: AsFd> OpCode for ReadManaged<S> {
         let buffer = self
             .buffer_pool
             .take(buffer_id)
-            .expect("Driver should be alive")
             .expect("Buffer should not be in use");
         self.buffer.replace(buffer);
     }
@@ -142,21 +143,22 @@ pub struct RecvManaged<S> {
     len: u32,
     flags: RecvFlags,
     buffer_group: u16,
-    buffer_pool: BufferPool,
+    buffer_pool: BufferPoolLease,
     buffer: Option<BufferRef>,
 }
 
 impl<S> RecvManaged<S> {
     /// Create [`RecvManaged`].
     pub fn new(fd: S, buffer_pool: &BufferPool, len: usize, flags: RecvFlags) -> io::Result<Self> {
+        let buffer_pool = buffer_pool.lease()?;
         Ok(Self {
             fd,
-            buffer_group: buffer_pool.buffer_group()?,
+            buffer_group: buffer_pool.buffer_group(),
             len: len.try_into().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "required length too long")
             })?,
             flags,
-            buffer_pool: buffer_pool.clone(),
+            buffer_pool,
             buffer: None,
         })
     }
@@ -183,7 +185,6 @@ unsafe impl<S: AsSocketState> OpCode for RecvManaged<S> {
         let buffer = self
             .buffer_pool
             .take(buffer_id)
-            .expect("Driver should be alive")
             .expect("Buffer should not be in use");
         self.buffer.replace(buffer);
     }
@@ -205,7 +206,7 @@ pub struct RecvFromManaged<S> {
     name_len: socklen_t,
     buffer_len: usize,
     buffer_group: u16,
-    buffer_pool: BufferPool,
+    buffer_pool: BufferPoolLease,
     buffer: Option<BufferRef>,
 }
 
@@ -229,14 +230,15 @@ impl<S> RecvFromManaged<S> {
     /// Create [`RecvFromManaged`].
     pub fn new(fd: S, buffer_pool: &BufferPool, len: usize, flags: RecvFlags) -> io::Result<Self> {
         let addr = SockAddrStorage::zeroed();
+        let buffer_pool = buffer_pool.lease()?;
         Ok(Self {
             fd,
-            buffer_group: buffer_pool.buffer_group()?,
+            buffer_group: buffer_pool.buffer_group(),
             flags,
             name_len: 0,
             buffer_len: len,
             addr,
-            buffer_pool: buffer_pool.clone(),
+            buffer_pool,
             buffer: None,
         })
     }
@@ -286,7 +288,6 @@ unsafe impl<S: AsSocketState> OpCode for RecvFromManaged<S> {
         let buffer = self
             .buffer_pool
             .take(buffer_id)
-            .expect("Driver should be alive")
             .expect("Buffer should not be in use");
         self.buffer.replace(buffer);
     }
@@ -360,7 +361,7 @@ impl<C: IoBufMut, S: AsFd> TakeBuffer for RecvMsgManaged<C, S> {
 }
 
 struct BufferGuard {
-    pool: BufferPool,
+    pool: BufferPoolLease,
     buffer_id: u16,
 }
 
@@ -386,7 +387,7 @@ struct MultishotResult {
 }
 
 impl MultishotResult {
-    pub fn new(result: io::Result<usize>, extra: Extra, pool: &BufferPool) -> Self {
+    pub fn new(result: io::Result<usize>, extra: Extra, pool: &BufferPoolLease) -> Self {
         let guard = extra.buffer_id().ok().map(|buffer_id| BufferGuard {
             pool: pool.clone(),
             buffer_id,
@@ -611,115 +612,34 @@ impl<S> TakeBuffer for RecvMulti<S> {
     }
 }
 
-#[derive(Debug)]
-#[repr(C)]
-#[allow(non_camel_case_types)]
-struct io_uring_recvmsg_out {
-    namelen: u32,
-    controllen: u32,
-    payloadlen: u32,
-    flags: u32,
-}
-
-struct RecvMsgMultiResultImpl {
-    buffer: BufferRef,
-    clen: usize,
-}
-
-const NLEN: usize = size_of::<SockAddrStorage>();
-
-impl RecvMsgMultiResultImpl {
-    unsafe fn new(buffer: BufferRef, clen: usize) -> Self {
-        assert!(buffer.len() >= size_of::<io_uring_recvmsg_out>());
-        let header = unsafe {
-            buffer
-                .as_init()
-                .as_ptr()
-                .cast::<io_uring_recvmsg_out>()
-                .read_unaligned()
-        };
-        let total_len =
-            size_of::<io_uring_recvmsg_out>() + NLEN + clen + header.payloadlen as usize;
-        assert!(buffer.len() >= total_len);
-        Self { buffer, clen }
-    }
-
-    fn header(&self) -> io_uring_recvmsg_out {
-        // SAFETY: we provide enough capacity for the header
-        unsafe {
-            self.buffer
-                .as_ptr()
-                .cast::<io_uring_recvmsg_out>()
-                .read_unaligned()
-        }
-    }
-
-    fn data(&self) -> &[u8] {
-        let offset = size_of::<io_uring_recvmsg_out>() + NLEN + self.clen;
-        &self.buffer.as_init()[offset..]
-    }
-
-    fn addr(&self) -> Option<SockAddr> {
-        let header = self.header();
-        if header.namelen == 0 {
-            None
-        } else {
-            let offset = size_of::<io_uring_recvmsg_out>();
-            let mut addr = SockAddrStorage::zeroed();
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    self.buffer.as_ptr().add(offset),
-                    &raw mut addr as *mut u8,
-                    header.namelen as usize,
-                );
-            }
-            Some(unsafe { SockAddr::new(addr, header.namelen as _) })
-        }
-    }
-
-    fn ancillary(&self) -> &[u8] {
-        let header = self.header();
-        let offset = size_of::<io_uring_recvmsg_out>() + NLEN;
-        &self.buffer.as_init()[offset..offset + header.controllen as usize]
-    }
-
-    fn flags(&self) -> ReturnFlags {
-        ReturnFlags::from_bits_retain(self.header().flags as _)
-    }
-}
-
-impl IntoInner for RecvMsgMultiResultImpl {
-    type Inner = BufferRef;
-
-    fn into_inner(self) -> Self::Inner {
-        self.buffer
-    }
-}
-
-struct RecvMsgMultiImpl<S: AsFd> {
+/// Receive data, ancillary data and source address multi times into
+/// multiple managed buffers.
+pub struct RecvMsgMulti<S: AsFd> {
     fd: S,
     flags: RecvFlags,
     control_len: usize,
     buffer_group: u16,
-    buffer_pool: BufferPool,
+    buffer_pool: BufferPoolLease,
     buffer: Option<BufferRef>,
     multishots: VecDeque<MultishotResult>,
     len: usize,
 }
 
-impl<S: AsFd> RecvMsgMultiImpl<S> {
+impl<S: AsFd> RecvMsgMulti<S> {
+    /// Create [`RecvMsgMulti`].
     pub fn new(
         fd: S,
         buffer_pool: &BufferPool,
         control_len: usize,
         flags: RecvFlags,
     ) -> io::Result<Self> {
+        let buffer_pool = buffer_pool.lease()?;
         Ok(Self {
             fd,
-            buffer_group: buffer_pool.buffer_group()?,
+            buffer_group: buffer_pool.buffer_group(),
             flags,
             control_len,
-            buffer_pool: buffer_pool.clone(),
+            buffer_pool,
             buffer: None,
             multishots: VecDeque::new(),
             len: 0,
@@ -727,21 +647,21 @@ impl<S: AsFd> RecvMsgMultiImpl<S> {
     }
 }
 
-impl<S: AsFd> TakeBuffer for RecvMsgMultiImpl<S> {
-    type Buffer = RecvMsgMultiResultImpl;
+impl<S: AsFd> TakeBuffer for RecvMsgMulti<S> {
+    type Buffer = RecvMsgMultiResult;
 
     fn take_buffer(self) -> Option<Self::Buffer> {
         let mut buffer = self.buffer?;
         unsafe { buffer.advance_to(self.len) };
-        Some(unsafe { RecvMsgMultiResultImpl::new(buffer, self.control_len) })
+        Some(unsafe { RecvMsgMultiResult::new(buffer, self.control_len) })
     }
 }
 
-unsafe impl<S: AsFd> OpCode for RecvMsgMultiImpl<S> {
+unsafe impl<S: AsFd> OpCode for RecvMsgMulti<S> {
     type Control = RecvFromManagedControl;
 
     unsafe fn init(&mut self, ctrl: &mut Self::Control) {
-        ctrl.msg.msg_namelen = NLEN as _;
+        ctrl.msg.msg_namelen = NAME_LEN as _;
         ctrl.msg.msg_controllen = self.control_len as _;
     }
 
@@ -787,7 +707,6 @@ unsafe impl<S: AsFd> OpCode for RecvMsgMultiImpl<S> {
         let buffer = self
             .buffer_pool
             .take(buffer_id)
-            .expect("Driver should be alive")
             .expect("Buffer should not be in use");
         self.buffer.replace(buffer);
         if let Ok(result) = result {
@@ -796,297 +715,9 @@ unsafe impl<S: AsFd> OpCode for RecvMsgMultiImpl<S> {
     }
 }
 
-struct RecvMsgMultiResultFallback {
-    buffer: BufferRef,
-    control: Vec<u8>,
-    addr: Option<SockAddr>,
-    return_flags: ReturnFlags,
-}
-
-impl RecvMsgMultiResultFallback {
-    fn data(&self) -> &[u8] {
-        self.buffer.as_init()
-    }
-
-    fn addr(&self) -> Option<SockAddr> {
-        self.addr.clone()
-    }
-
-    fn ancillary(&self) -> &[u8] {
-        self.control.as_init()
-    }
-
-    fn flags(&self) -> ReturnFlags {
-        self.return_flags
-    }
-}
-
-impl IntoInner for RecvMsgMultiResultFallback {
-    type Inner = BufferRef;
-
-    fn into_inner(self) -> Self::Inner {
-        self.buffer
-    }
-}
-
-struct RecvMsgMultiFallback<S: AsFd> {
-    op: RecvMsgManaged<Vec<u8>, S>,
-    len: usize,
-}
-
-impl<S: AsFd> RecvMsgMultiFallback<S> {
-    pub fn new(fd: S, pool: &BufferPool, control_len: usize, flags: RecvFlags) -> io::Result<Self> {
-        // The kernel advances `msg_controllen` by `CMSG_SPACE`, including
-        // padding that it does not write. Zero-initialize the allocation, but
-        // keep the vector length at zero so `advance_to` can set the actual
-        // control length once the operation completes.
-        let mut control = vec![0u8; control_len];
-        control.clear();
-        Ok(Self {
-            // With buffer selection, kernels before 6.0 treat a zero length as
-            // a zero-byte receive, which discards UDP datagrams. Use a length
-            // larger than any buffer pool entry (while fitting the kernel's
-            // `int`), and let buffer selection clamp it to the selected buffer.
-            op: RecvMsgManaged::new(fd, pool, i32::MAX as usize, control, flags)?,
-            len: 0,
-        })
-    }
-}
-
-impl<S: AsFd> TakeBuffer for RecvMsgMultiFallback<S> {
-    type Buffer = RecvMsgMultiResultFallback;
-
-    fn take_buffer(self) -> Option<Self::Buffer> {
-        let ((mut buffer, mut control), addr, control_len, return_flags) = self.op.take_buffer()?;
-        unsafe { buffer.advance_to(self.len) };
-        unsafe { control.advance_to(control_len) };
-        Some(RecvMsgMultiResultFallback {
-            buffer,
-            control,
-            addr,
-            return_flags,
-        })
-    }
-}
-
-unsafe impl<S: AsSocketState> OpCode for RecvMsgMultiFallback<S> {
-    type Control = RecvFromManagedControl;
-
-    unsafe fn init(&mut self, control: &mut Self::Control) {
-        unsafe { self.op.init(control) }
-    }
-
-    fn create_entry(&mut self, control: &mut Self::Control) -> OpEntry {
-        self.op.create_entry(control)
-    }
-
-    unsafe fn set_result(
-        &mut self,
-        control: &mut Self::Control,
-        result: &io::Result<usize>,
-        extra: &crate::Extra,
-    ) {
-        if let Ok(len) = result {
-            self.len = *len;
-        }
-        unsafe { self.op.set_result(control, result, extra) };
-    }
-}
-
-enum RecvMsgMultiResultInner {
-    Impl(RecvMsgMultiResultImpl),
-    Fallback(RecvMsgMultiResultFallback),
-}
-
-impl RecvMsgMultiResultInner {
-    unsafe fn new(buffer: BufferRef, clen: usize) -> Self {
-        Self::Impl(unsafe { RecvMsgMultiResultImpl::new(buffer, clen) })
-    }
-
-    fn data(&self) -> &[u8] {
-        match self {
-            Self::Impl(inner) => inner.data(),
-            Self::Fallback(inner) => inner.data(),
-        }
-    }
-
-    fn addr(&self) -> Option<SockAddr> {
-        match self {
-            Self::Impl(inner) => inner.addr(),
-            Self::Fallback(inner) => inner.addr(),
-        }
-    }
-
-    fn ancillary(&self) -> &[u8] {
-        match self {
-            Self::Impl(inner) => inner.ancillary(),
-            Self::Fallback(inner) => inner.ancillary(),
-        }
-    }
-
-    fn flags(&self) -> ReturnFlags {
-        match self {
-            Self::Impl(inner) => inner.flags(),
-            Self::Fallback(inner) => inner.flags(),
-        }
-    }
-}
-
-impl IntoInner for RecvMsgMultiResultInner {
-    type Inner = BufferRef;
-
-    fn into_inner(self) -> Self::Inner {
-        match self {
-            Self::Impl(inner) => inner.into_inner(),
-            Self::Fallback(inner) => inner.into_inner(),
-        }
-    }
-}
-
-/// Result of [`RecvMsgMulti`].
-pub struct RecvMsgMultiResult {
-    inner: RecvMsgMultiResultInner,
-}
-
-impl RecvMsgMultiResult {
-    /// Create [`RecvMsgMultiResult`] from a buffer received from
-    /// [`RecvMsgMulti`].
-    ///
-    /// # Safety
-    ///
-    /// The buffer must be received from [`RecvMsgMulti`] or have the same
-    /// format as the buffer received from [`RecvMsgMulti`].
-    pub unsafe fn new(buffer: BufferRef, clen: usize) -> Self {
-        Self {
-            inner: unsafe { RecvMsgMultiResultInner::new(buffer, clen) },
-        }
-    }
-
-    /// Get the payload data.
-    pub fn data(&self) -> &[u8] {
-        self.inner.data()
-    }
-
-    /// Get the source address if applicable.
-    pub fn addr(&self) -> Option<SockAddr> {
-        self.inner.addr()
-    }
-
-    /// Get the ancillary data.
-    pub fn ancillary(&self) -> &[u8] {
-        self.inner.ancillary()
-    }
-
-    /// Get flags returned by `recvmsg`.
-    pub fn flags(&self) -> ReturnFlags {
-        self.inner.flags()
-    }
-}
-
-impl IntoInner for RecvMsgMultiResult {
-    type Inner = BufferRef;
-
-    fn into_inner(self) -> Self::Inner {
-        self.inner.into_inner()
-    }
-}
-
-enum RecvMsgMultiInner<S: AsFd> {
-    Impl(RecvMsgMultiImpl<S>),
-    Fallback(RecvMsgMultiFallback<S>),
-}
-
-/// Receive data, ancillary data and source address multi times into
-/// multiple managed buffers.
-pub struct RecvMsgMulti<S: AsFd> {
-    inner: RecvMsgMultiInner<S>,
-}
-
-impl<S: AsFd> RecvMsgMulti<S> {
-    /// Create [`RecvMsgMulti`].
-    pub fn new(fd: S, pool: &BufferPool, control_len: usize, flags: RecvFlags) -> io::Result<Self> {
-        let inner = if is_op_supported((opcode::RecvMsgMulti::CODE, IORING_RECV_MULTISHOT as u16)) {
-            RecvMsgMultiInner::Impl(RecvMsgMultiImpl::new(fd, pool, control_len, flags)?)
-        } else {
-            RecvMsgMultiInner::Fallback(RecvMsgMultiFallback::new(fd, pool, control_len, flags)?)
-        };
-        Ok(Self { inner })
-    }
-}
-
-impl<S: AsFd> TakeBuffer for RecvMsgMulti<S> {
-    type Buffer = RecvMsgMultiResult;
-
-    fn take_buffer(self) -> Option<Self::Buffer> {
-        let res = match self.inner {
-            RecvMsgMultiInner::Impl(inner) => RecvMsgMultiResultInner::Impl(inner.take_buffer()?),
-            RecvMsgMultiInner::Fallback(inner) => {
-                RecvMsgMultiResultInner::Fallback(inner.take_buffer()?)
-            }
-        };
-        Some(RecvMsgMultiResult { inner: res })
-    }
-}
-
-unsafe impl<S: AsSocketState> OpCode for RecvMsgMulti<S> {
-    type Control = RecvFromManagedControl;
-
-    unsafe fn init(&mut self, control: &mut Self::Control) {
-        match &mut self.inner {
-            RecvMsgMultiInner::Impl(inner) => unsafe { inner.init(control) },
-            RecvMsgMultiInner::Fallback(inner) => unsafe { inner.init(control) },
-        }
-    }
-
-    fn create_entry(&mut self, control: &mut Self::Control) -> OpEntry {
-        match &mut self.inner {
-            RecvMsgMultiInner::Impl(inner) => inner.create_entry(control),
-            RecvMsgMultiInner::Fallback(inner) => inner.create_entry(control),
-        }
-    }
-
-    unsafe fn push_multishot(
-        &mut self,
-        control: &mut Self::Control,
-        result: io::Result<usize>,
-        extra: crate::Extra,
-    ) {
-        unsafe {
-            match &mut self.inner {
-                RecvMsgMultiInner::Impl(inner) => inner.push_multishot(control, result, extra),
-                RecvMsgMultiInner::Fallback(inner) => inner.push_multishot(control, result, extra),
-            }
-        }
-    }
-
-    fn pop_multishot(
-        &mut self,
-        control: &mut Self::Control,
-    ) -> Option<BufResult<usize, crate::sys::Extra>> {
-        match &mut self.inner {
-            RecvMsgMultiInner::Impl(inner) => inner.pop_multishot(control),
-            RecvMsgMultiInner::Fallback(inner) => inner.pop_multishot(control),
-        }
-    }
-
-    unsafe fn set_result(
-        &mut self,
-        control: &mut Self::Control,
-        result: &io::Result<usize>,
-        extra: &Extra,
-    ) {
-        unsafe {
-            match &mut self.inner {
-                RecvMsgMultiInner::Impl(inner) => inner.set_result(control, result, extra),
-                RecvMsgMultiInner::Fallback(inner) => inner.set_result(control, result, extra),
-            }
-        }
-    }
-}
-
 /// Result of [`RecvFromMulti`].
 pub struct RecvFromMultiResult {
-    inner: RecvMsgMultiResultInner,
+    inner: RecvMsgMultiResult,
 }
 
 impl RecvFromMultiResult {
@@ -1099,7 +730,7 @@ impl RecvFromMultiResult {
     /// format as the buffer received from [`RecvFromMulti`].
     pub unsafe fn new(buffer: BufferRef) -> Self {
         Self {
-            inner: unsafe { RecvMsgMultiResultInner::new(buffer, 0) },
+            inner: unsafe { RecvMsgMultiResult::new(buffer, 0) },
         }
     }
 
@@ -1179,7 +810,8 @@ impl<S: AsFd> TakeBuffer for RecvFromMulti<S> {
     type Buffer = RecvFromMultiResult;
 
     fn take_buffer(self) -> Option<Self::Buffer> {
-        let res = self.op.take_buffer()?;
-        Some(RecvFromMultiResult { inner: res.inner })
+        Some(RecvFromMultiResult {
+            inner: self.op.take_buffer()?,
+        })
     }
 }

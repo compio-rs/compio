@@ -285,7 +285,7 @@ impl AsyncReadManagedAt for File {
     async fn read_managed_at(&self, len: usize, pos: u64) -> io::Result<Option<Self::Buffer>> {
         let fd = self.inner.to_shared_fd();
         let res = Runtime::with_current(|rt| {
-            let buffer_pool = rt.buffer_pool()?;
+            let buffer_pool = rt.current_buffer_pool()?;
             let op = ReadManagedAt::new(fd, pos, &buffer_pool, len)?;
             io::Result::Ok(rt.submit(op))
         })?

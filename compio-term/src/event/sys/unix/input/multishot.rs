@@ -27,7 +27,7 @@ impl SubmitMultiFactory for ReadFactory {
     type Op = ReadOp;
 
     fn create(&mut self) -> io::Result<SubmitMultiManaged<Self::Op, Self::Buffer>> {
-        let pool = self.runtime.buffer_pool()?;
+        let pool = self.runtime.current_buffer_pool()?;
         let op = ReadMulti::new(self.terminal.clone(), &pool, 0)?;
         Ok(self.runtime.submit_multi(op).into_managed(pool))
     }

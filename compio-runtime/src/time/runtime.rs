@@ -7,7 +7,6 @@ use std::{
 use compio_log::{debug, instrument};
 
 use super::{Clock, Instant, Timer};
-use crate::ContextExt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TimerKey {
@@ -95,8 +94,7 @@ impl TimerRuntime {
         };
 
         debug!("pending");
-        // Timers only need the wake target, not I/O submission metadata.
-        let waker = cx.get_waker();
+        let waker = cx.waker();
         match slot {
             Some(current) => current.clone_from(waker),
             None => *slot = Some(waker.clone()),

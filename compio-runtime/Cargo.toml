@@ -22,7 +22,6 @@ compio-log = { workspace = true }
 compio-io = { workspace = true, optional = true }
 
 criterion = { workspace = true, optional = true }
-compio-send-wrapper = { workspace = true }
 futures-util = { workspace = true, features = ["io"] }
 scoped-tls = { workspace = true }
 pin-project-lite = { workspace = true }

@@ -35,7 +35,7 @@ impl AsyncReadManaged for ChildStdout {
     async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
         let fd = self.to_shared_fd();
         let res = Runtime::with_current(|rt| {
-            let buffer_pool = rt.buffer_pool()?;
+            let buffer_pool = rt.current_buffer_pool()?;
             let op = ReadManaged::new(fd, &buffer_pool, len)?;
             io::Result::Ok(rt.submit(op))
         })?
@@ -59,7 +59,7 @@ impl AsyncReadManaged for ChildStderr {
     async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
         let fd = self.to_shared_fd();
         let res = Runtime::with_current(|rt| {
-            let buffer_pool = rt.buffer_pool()?;
+            let buffer_pool = rt.current_buffer_pool()?;
             let op = ReadManaged::new(fd, &buffer_pool, len)?;
             io::Result::Ok(rt.submit(op))
         })?

@@ -375,11 +375,19 @@ impl UdpSocket {
 
     /// Receives multiple single datagram messages and ancillary data on the
     /// socket from the runtime's buffer pool.
+    ///
+    /// Each message takes one buffer, laid out as described by
+    /// [`RecvMsgMultiResult::buffer_len`]. Messages already received but not
+    /// yet yielded are dropped with the stream, so keep one stream to receive
+    /// continuously. They hold their buffers until yielded, so a busy socket
+    /// is better given a pool of its own, see
+    /// [`compio_runtime::FutureExt::with_buffer_pool`].
     pub fn recv_msg_multi(
         &self,
         control_len: usize,
     ) -> impl Stream<Item = io::Result<RecvMsgMultiResult>> {
-        self.inner.recv_msg_multi(control_len, RecvFlags::empty())
+        self.inner
+            .recv_msg_multi(control_len, RecvFlags::empty(), usize::MAX)
     }
 
     /// Sends data on the socket to the given address. On success, returns the

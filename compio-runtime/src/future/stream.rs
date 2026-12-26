@@ -9,14 +9,15 @@ use std::{
 
 use compio_buf::{BufResult, SetLenExt};
 use compio_driver::{
-    BufferPool, BufferRef, Extra, Key, OpCode, Proactor, PushEntry, TakeBuffer,
+    BufferPool, BufferRef, ErrorExt, Extra, Key, OpCode, Proactor, PushEntry, TakeBuffer,
     op::{RecvFromMultiResult, RecvMsgMultiResult},
 };
 use futures_util::{Stream, StreamExt, stream::FusedStream};
+use synchrony::unsync::event::EventListener;
 
 use crate::{
-    CancelToken, ContextExt,
-    future::{poll_task_with_extra, submit_raw},
+    CancelToken,
+    future::{Ext, poll_buffer, poll_task_with_extra, submit_raw},
 };
 
 pin_project_lite::pin_project! {
@@ -27,6 +28,8 @@ pin_project_lite::pin_project! {
     pub struct SubmitMulti<T: OpCode> {
         driver: Rc<RefCell<Proactor>>,
         state: Option<State<T>>,
+        // Releasing this pool cancels the operation.
+        pool: Option<BufferPool>,
     }
 
     impl<T: OpCode> PinnedDrop for SubmitMulti<T> {
@@ -56,6 +59,7 @@ impl<T: OpCode> SubmitMulti<T> {
         SubmitMulti {
             driver,
             state: Some(State::Idle { op }),
+            pool: None,
         }
     }
 
@@ -88,12 +92,13 @@ impl<T: OpCode + 'static> Stream for SubmitMulti<T> {
         loop {
             match this.state.take().expect("State error, this is a bug") {
                 State::Idle { op } => {
-                    let extra = cx.as_extra(|| this.driver.borrow().default_extra());
+                    let extra = Ext::with(|ext| ext.extra(|| this.driver.borrow().default_extra()));
                     let entry = submit_raw(&mut this.driver.borrow_mut(), op, extra);
                     match entry {
                         PushEntry::Pending(key) => {
-                            if let Some(cancel) = cx.get_cancel() {
-                                cancel.register(&key);
+                            Ext::with(|ext| ext.register_cancel(&key));
+                            if let Some(pool) = this.pool {
+                                this.driver.borrow_mut().cancel_on_release(pool, &key);
                             }
 
                             *this.state = Some(State::submitted(key))
@@ -115,7 +120,7 @@ impl<T: OpCode + 'static> Stream for SubmitMulti<T> {
                         return Poll::Ready(Some(res));
                     }
 
-                    match poll_task_with_extra(&mut driver, cx.get_waker(), key) {
+                    match poll_task_with_extra(&mut driver, cx.waker(), key) {
                         PushEntry::Pending(key) => {
                             *this.state = Some(State::submitted(key));
 
@@ -183,10 +188,11 @@ where
 
 impl<T: OpCode, B: HandleBufferRef + 'static> SubmitMultiManaged<T, B> {
     fn new(
-        stream: SubmitMulti<T>,
+        mut stream: SubmitMulti<T>,
         buffer_pool: BufferPool,
         param: <B as HandleBufferRef>::Param,
     ) -> Self {
+        stream.pool = Some(buffer_pool.clone());
         Self {
             inner: Some(stream),
             buffer_pool,
@@ -354,15 +360,34 @@ where
 
 /// A wrapper around [`SubmitMultiManaged`] that submits operations
 /// automatically until the stream is finished.
+///
+/// When the buffer pool has no available buffer, it waits for one to be
+/// returned before submitting again, or for the scoped cancel token. Before
+/// its first operation, it takes the pool to be
+/// [`Runtime::current_buffer_pool`]. A buffer held by the task polling the
+/// stream counts as unavailable, so holding all of them stalls the stream.
+///
+/// [`Runtime::current_buffer_pool`]: crate::Runtime::current_buffer_pool
 pub struct SubmitMultiStream<F: SubmitMultiFactory> {
     factory: F,
     op: Option<SubmitMultiManaged<F::Op, F::Buffer>>,
+    /// The pool of the latest operation, and its returned count before that
+    /// operation was submitted
+    returned: Option<(BufferPool, u64)>,
+    exhausted: bool,
+    listen: Option<EventListener>,
 }
 
 impl<F: SubmitMultiFactory> SubmitMultiStream<F> {
     /// Creates a new [`SubmitMultiStream`] with `factory`.
     pub fn new(factory: F) -> Self {
-        Self { factory, op: None }
+        Self {
+            factory,
+            op: None,
+            returned: None,
+            exhausted: false,
+            listen: None,
+        }
     }
 }
 
@@ -373,8 +398,15 @@ where
     type Item = io::Result<F::Buffer>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
         loop {
-            match &mut self.op {
+            if this.exhausted {
+                if let Some((pool, since)) = &this.returned {
+                    std::task::ready!(poll_buffer(pool, *since, &mut this.listen, cx));
+                }
+                this.exhausted = false;
+            }
+            match &mut this.op {
                 Some(op) => match std::task::ready!(Pin::new(op).poll_next(cx)) {
                     Some(Ok(Some(buffer))) => {
                         if buffer.is_empty() {
@@ -384,16 +416,52 @@ where
                         }
                     }
                     Some(Ok(None)) => break Poll::Ready(None),
+                    Some(Err(e)) if e.is_buffer_exhausted() => {
+                        this.op = None;
+                        this.exhausted = true;
+                    }
+                    // A cancelled token ends the stream below.
+                    Some(Err(e))
+                        if e.is_cancelled()
+                            && Ext::with(|ext| {
+                                ext.cancel().is_some_and(CancelToken::is_cancelled)
+                            }) =>
+                    {
+                        this.op = None
+                    }
                     Some(Err(e)) => break Poll::Ready(Some(Err(e))),
-                    None => self.op = None,
+                    None => this.op = None,
                 },
-                None if cx.get_cancel().is_some_and(CancelToken::is_cancelled) => {
+                None if Ext::with(|ext| ext.cancel().is_some_and(CancelToken::is_cancelled)) => {
                     break Poll::Ready(None);
                 }
-                None => match self.factory.create() {
-                    Ok(op) => self.op = Some(op),
-                    Err(e) => break Poll::Ready(Some(Err(e))),
-                },
+                None => {
+                    match this.factory.create() {
+                        Ok(op) => {
+                            let pool = op.buffer_pool.clone();
+                            let since = pool.returned();
+                            this.returned = Some((pool, since));
+                            this.op = Some(op);
+                        }
+                        Err(e) if e.is_buffer_exhausted() => {
+                            // Nothing ran since the failure, so counting from
+                            // now misses no return.
+                            let pool = match this.returned.take() {
+                                Some((pool, _)) => pool,
+                                None => match crate::Runtime::with_current(|rt| {
+                                    rt.current_buffer_pool()
+                                }) {
+                                    Ok(pool) => pool,
+                                    Err(_) => break Poll::Ready(Some(Err(e))),
+                                },
+                            };
+                            let since = pool.returned();
+                            this.returned = Some((pool, since));
+                            this.exhausted = true;
+                        }
+                        Err(e) => break Poll::Ready(Some(Err(e))),
+                    }
+                }
             }
         }
     }

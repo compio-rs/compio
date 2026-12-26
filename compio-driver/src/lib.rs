@@ -50,14 +50,14 @@ mod buffer_alloc;
 pub use buffer_alloc::{BoxAllocator, BufferAllocator};
 
 mod buffer_pool;
-pub use buffer_pool::{BufferPool, BufferRef};
+pub use buffer_pool::{BufferPool, BufferPoolBuilder, BufferRef};
 
 mod fixed_pool;
 pub use fixed_pool::{FixedBuf, FixedBufWaiter, FixedPool, FixedPoolBuilder, FixedRef};
 
 use crate::{
-    buffer_alloc::BufferAlloc, buffer_pool::BufferPoolState, fixed_pool::FixedPoolState,
-    key::ErasedKey, panic::resume_unwind_io, sys::op::OpCodeFlag,
+    buffer_pool::BufferPools, fixed_pool::FixedPoolState, key::ErasedKey, panic::resume_unwind_io,
+    sys::op::OpCodeFlag,
 };
 
 /// An operation that is pending or has completed immediately.
@@ -103,19 +103,10 @@ impl<K, R> PushEntry<K, R> {
 /// Low-level actions of completion-based IO.
 /// It owns the operations to keep the driver safe.
 pub struct Proactor {
+    // Dropped first, so that no operation uses the pools when they are freed.
     driver: Driver,
-    buffer_pool: BufferPoolState,
+    buffer_pools: BufferPools,
     fixed_pool: FixedPoolState,
-}
-
-impl Drop for Proactor {
-    fn drop(&mut self) {
-        let BufferPoolState::Init(buffer_pool) = &mut self.buffer_pool else {
-            return;
-        };
-        debug_assert!(buffer_pool.is_unique()); // Just in case. Shouldn't happen
-        _ = unsafe { buffer_pool.release(&mut self.driver) };
-    }
 }
 
 assert_not_impl!(Proactor, Send);
@@ -135,12 +126,7 @@ impl Proactor {
     fn with_builder(builder: &ProactorBuilder) -> io::Result<Self> {
         Ok(Self {
             driver: Driver::new(builder)?,
-            buffer_pool: BufferPoolState::Uninit {
-                allocator: builder.buffer_pool_allocator,
-                num_of_bufs: builder.buffer_pool_size,
-                buffer_len: builder.buffer_pool_buffer_len,
-                flags: builder.buffer_pool_flag,
-            },
+            buffer_pools: BufferPools::new(builder.buffer_pool),
             fixed_pool: match &builder.fixed_pool {
                 Some(pool) => FixedPoolState::Uninit(pool.clone()),
                 None => FixedPoolState::Empty,
@@ -473,12 +459,49 @@ impl Proactor {
         Err(unsupported(personality))
     }
 
-    /// Get the buffer pool of the driver.
+    /// Get the default buffer pool of the driver.
     ///
     /// This will lazily initialize the pool at the first time it's accessed,
     /// and future access to the pool will be cheap and infallible.
     pub fn buffer_pool(&mut self) -> io::Result<BufferPool> {
-        self.buffer_pool.get(&mut self.driver)
+        self.buffer_pools.default_pool(&mut self.driver)
+    }
+
+    /// Create a buffer pool owned by this proactor until
+    /// [`Self::release_buffer_pool`] or the proactor is dropped.
+    ///
+    /// On io-uring the buffers are registered as a buffer ring the kernel
+    /// selects from. Without recvmsg multishot (Linux 6.0), or if the ring
+    /// cannot be registered, the pool falls back to user space; see
+    /// `BufferPool::is_io_uring`.
+    pub fn create_buffer_pool(&mut self, builder: &BufferPoolBuilder) -> io::Result<BufferPool> {
+        self.buffer_pools.create(&mut self.driver, builder)
+    }
+
+    /// Release a buffer pool created by [`Self::create_buffer_pool`].
+    ///
+    /// New operations can no longer use the pool, and the operations tracked
+    /// with [`Self::cancel_on_release`] are cancelled. The memory is freed once
+    /// every operation that may use it has ended. Releasing a pool again does
+    /// nothing; the default pool and pools of other proactors cannot be
+    /// released.
+    pub fn release_buffer_pool(&mut self, pool: &BufferPool) -> io::Result<()> {
+        for op in self.buffer_pools.release(&mut self.driver, pool)? {
+            self.cancel_token(op);
+        }
+        Ok(())
+    }
+
+    /// Whether the buffer pool belongs to this proactor.
+    pub fn owns_buffer_pool(&self, pool: &BufferPool) -> bool {
+        self.buffer_pools.owns(pool)
+    }
+
+    /// Cancel the operation when the buffer pool is released.
+    pub fn cancel_on_release<T: OpCode>(&mut self, pool: &BufferPool, key: &Key<T>) {
+        if !self.buffer_pools.is_default(pool) {
+            pool.track(self.register_cancel(key));
+        }
     }
 
     /// Transfer a fixed pool to this proactor until shutdown. Returns
@@ -620,10 +643,7 @@ pub struct ProactorBuilder {
     driver_type: Option<DriverType>,
     drop_timeout: Duration,
     op_flags: OpCodeFlag,
-    buffer_pool_size: u16,
-    buffer_pool_flag: u16,
-    buffer_pool_buffer_len: usize,
-    buffer_pool_allocator: BufferAlloc,
+    buffer_pool: BufferPoolBuilder,
     fixed_pool: Option<FixedPoolBuilder>,
 }
 
@@ -661,10 +681,7 @@ impl ProactorBuilder {
             driver_type: None,
             drop_timeout: Duration::from_secs(5),
             op_flags: OpCodeFlag::empty(),
-            buffer_pool_size: 8,
-            buffer_pool_flag: 0,
-            buffer_pool_buffer_len: 8192,
-            buffer_pool_allocator: BufferAlloc::new::<BoxAllocator>(),
+            buffer_pool: BufferPoolBuilder::new(),
             fixed_pool: None,
         }
     }
@@ -927,34 +944,21 @@ impl ProactorBuilder {
         self
     }
 
-    /// Number of buffers in the buffer pool.
+    /// Number of buffers in the default buffer pool.
     ///
     /// `size` will be rounded up if it's not power of 2.
     ///
     /// Default to be `8`.
     pub fn buffer_pool_size(&mut self, size: NonZero<u16>) -> &mut Self {
-        self.buffer_pool_size = size.get();
+        self.buffer_pool.count(size.get());
         self
     }
 
-    /// Flag to be used to initialize buffer pool.
-    ///
-    /// This is only supported on io-uring driver. `IOU_PBUF_RING_INC` is
-    /// refused when the pool is created: the pool gives a buffer back to the
-    /// ring once its completion is dropped, while on an incrementally consumed
-    /// ring the kernel may still be writing into it.
-    ///
-    /// Default to be `0`.
-    pub fn buffer_pool_flag(&mut self, flag: u16) -> &mut Self {
-        self.buffer_pool_flag = flag;
-        self
-    }
-
-    /// Length of each buffer pool's buffer.
+    /// Length of each buffer in the default buffer pool.
     ///
     /// Default to be `8192`.
     pub fn buffer_pool_buffer_len(&mut self, size: usize) -> &mut Self {
-        self.buffer_pool_buffer_len = size;
+        self.buffer_pool.buffer_len(size);
         self
     }
 
@@ -975,7 +979,7 @@ impl ProactorBuilder {
     /// [very poor]: https://github.com/compio-rs/compio/issues/472
     /// [a bug related to FSRM]: https://bugs.launchpad.net/ubuntu/+source/glibc/+bug/2030515
     pub fn buffer_pool_allocator<A: BufferAllocator>(&mut self) -> &mut Self {
-        self.buffer_pool_allocator = BufferAlloc::new::<A>();
+        self.buffer_pool.allocator::<A>();
         self
     }
 
@@ -1021,6 +1025,16 @@ pub trait ErrorExt: seal::Seal {
         self.as_io_error()
             .and_then(io::Error::raw_os_error)
             .is_some_and(|e| e == CANCEL_ERROR)
+    }
+
+    /// Whether the error means a buffer pool has no available buffer.
+    ///
+    /// On io-uring every `ENOBUFS` completion reports this, since the kernel
+    /// uses it for an empty buffer ring.
+    fn is_buffer_exhausted(&self) -> bool {
+        self.as_io_error()
+            .and_then(io::Error::get_ref)
+            .is_some_and(|e| e.is::<buffer_pool::Exhausted>())
     }
 }
 

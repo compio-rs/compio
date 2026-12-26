@@ -8,16 +8,17 @@ use std::{
     pin::pin,
     sync::{Arc, atomic::Ordering},
     task::{Poll, Waker},
+    time::Duration,
 };
 
-use compio_buf::{BufResult, bytes::Bytes};
+use compio_buf::bytes::Bytes;
 use compio_log::{Instrument, error};
 #[cfg(rustls)]
 use compio_net::ToSocketAddrsAsync;
 use compio_net::UdpSocket;
-use compio_runtime::SpawnMeta;
+use compio_runtime::{BufferPool, BufferPoolBuilder, Runtime, SpawnMeta};
 use flume::{Receiver, Sender, unbounded};
-use futures_util::{StreamExt, future::LocalBoxFuture};
+use futures_util::{Stream, StreamExt, future::LocalBoxFuture};
 use quinn_proto::{
     ClientConfig, ConnectError, ConnectionError, ConnectionHandle, DatagramEvent, EndpointConfig,
     EndpointEvent, ServerConfig, Transmit, VarInt,
@@ -27,10 +28,13 @@ use rustc_hash::FxHashMap as HashMap;
 use crate::{
     Connecting, ConnectionEvent, Incoming, RecvMeta, Socket,
     sync::{atomic::AtomicUsize, event::Event, mutex_blocking::Mutex, shared::Shared},
+    work_limiter::WorkLimiter,
 };
 
 // Beyond this, responses are dropped like lost packets, as quinn does.
 const MAX_RESPONSES: usize = 64;
+// Same as quinn.
+const RECV_TIME_BOUND: Duration = Duration::from_micros(50);
 
 #[derive(Debug)]
 struct EndpointState {
@@ -302,9 +306,10 @@ impl EndpointInner {
     async fn run(&self) -> io::Result<()> {
         // Same as quinn.
         const IO_LOOP_BOUND: usize = 160;
+        const RECV_BUFFERS: u16 = 64;
 
         // Runs however the driver ends, including when its task is dropped.
-        struct ExitGuard<'a>(&'a EndpointInner);
+        struct ExitGuard<'a>(&'a EndpointInner, Option<BufferPool>);
 
         impl Drop for ExitGuard<'_> {
             fn drop(&mut self) {
@@ -312,26 +317,40 @@ impl EndpointInner {
                 state.driver_exited = true;
                 state.connections.clear();
                 state.on_incoming.notify(usize::MAX);
+                drop(state);
+                // The runtime may be gone if the task is dropped with it.
+                if let Some(pool) = &self.1 {
+                    _ = Runtime::try_with_current(|rt| rt.release_buffer_pool(pool));
+                }
             }
         }
 
-        let _exit = ExitGuard(self);
+        let mut exit = ExitGuard(self, None);
+        // Linux GRO and Windows URO both coalesce at most 64 KiB.
+        let payload_len = (self
+            .state
+            .lock()
+            .endpoint
+            .config()
+            .get_max_udp_payload_size()
+            .min(64 * 1024) as usize
+            * self.socket.max_gro_segments())
+        .min(u16::MAX as usize);
+        let pool = Runtime::with_current(|rt| {
+            rt.create_buffer_pool(
+                BufferPoolBuilder::new()
+                    .count(RECV_BUFFERS)
+                    .buffer_len(Socket::message_len(payload_len)),
+            )
+        })?;
+        exit.1 = Some(pool.clone());
 
         let closing =
             |state: &EndpointState| self.ref_count.load(Ordering::Relaxed) == 0 && state.is_idle();
-        let mut recv = pin!(
-            self.socket.recv(Vec::with_capacity(
-                self.state
-                    .lock()
-                    .endpoint
-                    .config()
-                    .get_max_udp_payload_size()
-                    .min(64 * 1024) as usize
-                    * self.socket.max_gro_segments(),
-            ))
-        );
+        let mut recv = pin!(self.socket.recv_multi(pool.clone()));
         let mut events = self.events.1.stream();
         let mut responding = Vec::<LocalBoxFuture<'_, ()>>::new();
+        let mut limiter = WorkLimiter::new(RECV_TIME_BOUND);
 
         poll_fn(|cx| {
             // Events first, so datagrams see up-to-date connection state.
@@ -348,16 +367,28 @@ impl EndpointInner {
             };
             let mut keep_going = handled == IO_LOOP_BOUND;
 
-            // Drain fully, or the socket may overflow while others run.
-            while !closing_now && let Poll::Ready(BufResult(res, buf)) = recv.as_mut().poll(cx) {
-                match res {
-                    Ok(Some(meta)) => self.state.lock().handle_data(meta, &buf),
-                    Ok(None) => {}
-                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
-                    Err(e) => return Poll::Ready(Err(e)),
+            // Bounded like quinn, checked once a received batch is handled.
+            limiter.start_cycle();
+            while !closing_now && let Poll::Ready(msg) = recv.as_mut().poll_next(cx) {
+                match msg {
+                    Some(Ok(msg)) => {
+                        if let Some(meta) = Socket::message_meta(&msg)? {
+                            self.state.lock().handle_data(meta, msg.data());
+                        }
+                    }
+                    Some(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                    Some(Err(e)) => return Poll::Ready(Err(e)),
+                    // Ends only on a cancelled token, which the endpoint never
+                    // sets; receive again rather than stop the endpoint.
+                    None => recv.set(self.socket.recv_multi(pool.clone())),
                 }
-                recv.set(self.socket.recv(buf));
+                limiter.record_work(1);
+                if recv.size_hint().0 == 0 && !limiter.allow_work() {
+                    keep_going = true;
+                    break;
+                }
             }
+            limiter.finish_cycle();
 
             {
                 let mut state = self.state.lock();

@@ -4,6 +4,8 @@ use compio_buf::{IntoInner, IoBuf, IoBufMut, SetLenExt};
 use rustix::net::{RecvFlags, ReturnFlags};
 use socket2::SockAddr;
 
+pub use super::recv_msg::RecvMsgMultiResult;
+use super::recv_msg::{Region, finish, regions};
 use crate::{
     AsFd, BufferPool, BufferRef,
     op::{RecvMsg, TakeBuffer},
@@ -194,62 +196,26 @@ impl<S: AsFd> TakeBuffer for RecvFromMulti<S> {
     }
 }
 
-/// Result of [`RecvMsgMulti`].
-pub struct RecvMsgMultiResult {
-    buffer: BufferRef,
-    control: BufferRef,
-    addr: Option<SockAddr>,
-    return_flags: ReturnFlags,
-}
-
-impl RecvMsgMultiResult {
-    #[doc(hidden)]
-    pub unsafe fn new(_: BufferRef, _: usize) -> Self {
-        unreachable!("should not be called directly")
-    }
-
-    /// Get the payload data.
-    pub fn data(&self) -> &[u8] {
-        self.buffer.as_init()
-    }
-
-    /// Get the source address if applicable.
-    pub fn addr(&self) -> Option<SockAddr> {
-        self.addr.clone()
-    }
-
-    /// Get the ancillary data.
-    pub fn ancillary(&self) -> &[u8] {
-        self.control.as_init()
-    }
-
-    /// Get flags returned by `recvmsg`.
-    pub fn flags(&self) -> ReturnFlags {
-        self.return_flags
-    }
-}
-
-impl IntoInner for RecvMsgMultiResult {
-    type Inner = BufferRef;
-
-    fn into_inner(self) -> Self::Inner {
-        self.buffer
-    }
-}
-
 /// Receive data, ancillary data and source address multi times into multiple
 /// managed buffers.
 pub struct RecvMsgMulti<S: AsFd> {
-    pub(crate) op: RecvMsgManaged<BufferRef, S>,
+    pub(crate) op: RecvMsg<[Region; 1], Region, S>,
     pub(crate) len: usize,
+    // Declared after `op`, whose regions point into it.
+    buffer: BufferRef,
+    control_len: usize,
 }
 
 impl<S: AsFd> RecvMsgMulti<S> {
     /// Create [`RecvMsgMulti`].
     pub fn new(fd: S, pool: &BufferPool, control_len: usize, flags: RecvFlags) -> io::Result<Self> {
+        let mut buffer = pool.pop()?;
+        let (payload, control, _) = regions(&mut buffer, control_len)?;
         Ok(Self {
-            op: RecvMsgManaged::new(fd, pool, 0, pool.pop()?.with_capacity(control_len), flags)?,
+            op: RecvMsg::new(fd, [payload], control, flags),
             len: 0,
+            buffer,
+            control_len,
         })
     }
 }
@@ -258,14 +224,17 @@ impl<S: AsFd> TakeBuffer for RecvMsgMulti<S> {
     type Buffer = RecvMsgMultiResult;
 
     fn take_buffer(self) -> Option<Self::Buffer> {
-        let ((mut buffer, mut control), addr, control_len, return_flags) = self.op.take_buffer()?;
-        unsafe { buffer.advance_to(self.len) };
-        unsafe { control.advance_to(control_len) };
-        Some(RecvMsgMultiResult {
-            buffer,
-            control,
-            addr,
-            return_flags,
+        let (_, addr, control_len, flags) = self.op.into_inner();
+        // SAFETY: The operation received into the regions of the buffer.
+        Some(unsafe {
+            finish(
+                self.buffer,
+                self.control_len,
+                addr.as_ref(),
+                control_len,
+                self.len,
+                flags,
+            )
         })
     }
 }

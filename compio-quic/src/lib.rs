@@ -34,6 +34,7 @@ mod incoming;
 mod recv_stream;
 mod send_stream;
 mod socket;
+mod work_limiter;
 
 #[cfg(rustls)]
 pub use builder::{ClientBuilder, ServerBuilder};

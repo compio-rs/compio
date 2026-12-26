@@ -10,8 +10,6 @@ use std::{
 use compio_driver::{FixedBufWaiter, FixedRef, Proactor, PushEntry};
 use futures_util::future::FusedFuture;
 
-use super::ContextExt;
-
 /// The future returned by [`crate::Runtime::fixed_buf`] and
 /// [`crate::FixedRefExt::get`]. Dropping it cancels any pending wait.
 #[derive(Debug)]
@@ -41,7 +39,7 @@ impl Future for FixedBufFuture {
     type Output = io::Result<FixedRef>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let waker = cx.get_waker();
+        let waker = cx.waker();
         let entry = match mem::replace(&mut self.state, State::Done) {
             State::Idle => {
                 let driver = self.driver.upgrade().ok_or(io::ErrorKind::NotFound)?;

@@ -1,62 +1,92 @@
 //! Future combinators.
 
+mod buffer_pool;
 mod cancel;
 mod personality;
 
-use std::borrow::Cow;
-
+pub use buffer_pool::*;
 pub use cancel::*;
-use compio_driver::Extra;
+use compio_driver::{BufferPool, Extra, Key, OpCode};
 use futures_util::Stream;
 pub use personality::*;
 
 use crate::CancelToken;
 
-#[non_exhaustive]
-#[derive(Debug, Default)]
-pub(crate) struct Ext<'a> {
+scoped_tls::scoped_thread_local!(static CURRENT_EXT: Ext);
+
+/// Data the combinators pass down to the operations polled inside them.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Ext {
     personality: Option<u16>,
-    cancel: Option<Cow<'a, CancelToken>>,
+    cancel: Option<CancelToken>,
+    buffer_pool: Option<BufferPool>,
 }
 
-impl<'a> Ext<'a> {
-    pub fn to_owned(&self) -> Ext<'static> {
-        Ext {
-            personality: self.personality,
-            cancel: self
-                .cancel
-                .as_ref()
-                .map(|x| Cow::Owned(x.clone().into_owned())),
+impl Ext {
+    /// Calls `f` with the data in scope, or the default if none is.
+    pub fn with<R>(f: impl FnOnce(&Ext) -> R) -> R {
+        if CURRENT_EXT.is_set() {
+            CURRENT_EXT.with(f)
+        } else {
+            f(&Ext::default())
         }
     }
-}
 
-impl<'a> Ext<'a> {
+    /// Runs `f` with `self` in scope.
+    pub fn scope<R>(&self, f: impl FnOnce() -> R) -> R {
+        CURRENT_EXT.set(self, f)
+    }
+
+    /// Runs `f` with no data in scope, for code that must not inherit it.
+    pub fn isolate<R>(f: impl FnOnce() -> R) -> R {
+        if CURRENT_EXT.is_set() {
+            CURRENT_EXT.set(&Ext::default(), f)
+        } else {
+            f()
+        }
+    }
+
     pub fn with_personality(&self, personality: u16) -> Self {
         Self {
             personality: Some(personality),
-            cancel: self.cancel.clone(),
+            ..self.clone()
         }
     }
 
-    pub fn with_cancel(&self, token: &'a CancelToken) -> Self {
+    pub fn with_cancel(&self, token: &CancelToken) -> Self {
         Self {
-            personality: self.personality,
-            cancel: Some(Cow::Borrowed(token)),
+            cancel: Some(token.clone()),
+            ..self.clone()
         }
     }
 
-    pub fn get_cancel(&self) -> Option<&CancelToken> {
-        self.cancel.as_deref()
+    pub fn with_buffer_pool(&self, pool: &BufferPool) -> Self {
+        Self {
+            buffer_pool: Some(pool.clone()),
+            ..self.clone()
+        }
     }
 
-    pub fn set_extra(&self, extra: &mut Extra) -> bool {
-        let mut changed = false;
-        if let Some(personality) = self.personality {
-            extra.set_personality(personality);
-            changed = true;
+    pub fn cancel(&self) -> Option<&CancelToken> {
+        self.cancel.as_ref()
+    }
+
+    pub fn buffer_pool(&self) -> Option<&BufferPool> {
+        self.buffer_pool.as_ref()
+    }
+
+    pub fn register_cancel<T: OpCode>(&self, key: &Key<T>) {
+        if let Some(cancel) = &self.cancel {
+            cancel.register(key);
         }
-        changed
+    }
+
+    /// The [`Extra`] to submit with, if it differs from the default.
+    pub fn extra(&self, default: impl FnOnce() -> Extra) -> Option<Extra> {
+        let personality = self.personality?;
+        let mut extra = default();
+        extra.set_personality(personality);
+        Some(extra)
     }
 }
 
@@ -64,14 +94,11 @@ impl<'a> Ext<'a> {
 ///
 /// # Implementation
 ///
-/// Extra data are passed down to runtime when the combinators are polled using
-/// a custom [`Waker`], and those data are single-threaded. This means
-/// - when [`Waker`]s are sent to other threads, the data will be lost.
-/// - when using a "sub-executor" like `FuturesUnordered`, which also creates
-///   its own waker, the data will be lost.
-///
-/// So try to keep the path from the wrapped future to runtime clean, something
-/// like this will generally work:
+/// The combinators make their data current on this thread while the wrapped
+/// future is being polled, and compio operations read it when they are
+/// submitted. The data therefore reach every operation polled inside, including
+/// those under a sub-executor like `FuturesUnordered`, but not tasks spawned
+/// from it, which are polled on their own.
 ///
 /// ```rust,ignore
 /// use std::vec::Vec;
@@ -83,8 +110,6 @@ impl<'a> Ext<'a> {
 /// let cancel = CancelToken::new();
 /// file.read(Vec::with_capacity(1024)).with_cancel(cancel.clone()).await;
 /// ```
-///
-/// [`Waker`]: std::task::Waker
 pub trait FutureExt {
     /// Sets the personality for this future.
     ///
@@ -107,6 +132,20 @@ pub trait FutureExt {
     {
         WithCancel::new(self, token)
     }
+
+    /// Sets the buffer pool for the managed operations in this future.
+    ///
+    /// The pool must belong to the runtime, see
+    /// [`Runtime::current_buffer_pool`]. If multiple pools are set, the
+    /// innermost one takes precedence.
+    ///
+    /// [`Runtime::current_buffer_pool`]: crate::Runtime::current_buffer_pool
+    fn with_buffer_pool(self, pool: BufferPool) -> WithBufferPool<Self>
+    where
+        Self: Sized,
+    {
+        WithBufferPool::new(self, pool)
+    }
 }
 
 impl<F: Future + ?Sized> FutureExt for F {}
@@ -115,14 +154,8 @@ impl<F: Future + ?Sized> FutureExt for F {}
 ///
 /// # Implementation
 ///
-/// Extra data are passed down to runtime when the combinators are polled using
-/// a custom [`Waker`], and those data are single-threaded. This means
-/// - when [`Waker`]s are sent to other threads, the data will be lost.
-/// - when using a "sub-executor" like `FuturesUnordered`, which also creates
-///   its own waker, the data will be lost.
-///
-/// So try to keep the path from the wrapped stream to runtime clean, something
-/// like this will generally work:
+/// See [`FutureExt`]. A stream submits operations on each poll, so wrap the
+/// whole stream rather than a single `next()`:
 ///
 /// ```rust,ignore
 /// use std::vec::Vec;
@@ -137,8 +170,6 @@ impl<F: Future + ?Sized> FutureExt for F {}
 ///     let _ = buf.unwrap();
 /// }
 /// ```
-///
-/// [`Waker`]: std::task::Waker
 pub trait StreamExt {
     /// Sets the personality for this stream.
     ///
@@ -160,6 +191,16 @@ pub trait StreamExt {
         Self: Sized,
     {
         WithCancel::new(self, token)
+    }
+
+    /// Sets the buffer pool for the managed operations in this stream.
+    ///
+    /// See [`FutureExt::with_buffer_pool`].
+    fn with_buffer_pool(self, pool: BufferPool) -> WithBufferPool<Self>
+    where
+        Self: Sized,
+    {
+        WithBufferPool::new(self, pool)
     }
 }
 

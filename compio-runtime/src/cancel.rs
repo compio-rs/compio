@@ -13,7 +13,7 @@ use compio_driver::{Cancel, Key, OpCode, Proactor};
 use futures_util::{FutureExt, ready};
 use synchrony::unsync::event::{Event, EventListener};
 
-use crate::{ContextExt, Runtime};
+use crate::{Runtime, future::Ext};
 
 struct Inner {
     tokens: RefCell<HashSet<Cancel>>,
@@ -131,10 +131,13 @@ impl CancelToken {
 
     /// Try to get the current cancel token associated with the future.
     ///
-    /// This is done by checking if the current context has a cancel token
-    /// associated with it.
+    /// This returns the token set by the innermost [`FutureExt::with_cancel`]
+    /// or [`StreamExt::with_cancel`] being polled.
+    ///
+    /// [`FutureExt::with_cancel`]: crate::FutureExt::with_cancel
+    /// [`StreamExt::with_cancel`]: crate::StreamExt::with_cancel
     pub async fn current() -> Option<Self> {
-        std::future::poll_fn(|cx| Poll::Ready(cx.get_cancel().cloned())).await
+        Ext::with(|ext| ext.cancel().cloned())
     }
 }
 

@@ -15,21 +15,13 @@ impl BufControl {
         }
     }
 
-    #[allow(dead_code)]
-    pub unsafe fn release(&mut self, _: &mut crate::Driver) -> io::Result<()> {
-        Ok(())
-    }
-
     pub fn pop(&mut self) -> io::Result<u16> {
-        self.queue.pop_front().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::ResourceBusy,
-                "buffer ring has no available buffer",
-            )
-        })
+        self.queue
+            .pop_front()
+            .ok_or_else(crate::buffer_pool::Exhausted::error)
     }
 
-    pub unsafe fn reset(&mut self, buffer_id: u16, _: BufPtr, _: u32) {
+    pub fn reset(&mut self, buffer_id: u16) {
         self.queue.push_back(buffer_id);
     }
 }

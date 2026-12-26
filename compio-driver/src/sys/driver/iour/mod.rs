@@ -736,10 +736,7 @@ fn create_result(result: i32) -> io::Result<usize> {
     if result < 0 {
         // ENOBUFS indicates the io_uring buffer pool has no available buffer.
         if -result == libc::ENOBUFS {
-            Err(io::Error::new(
-                io::ErrorKind::ResourceBusy,
-                "buffer ring has no available buffer",
-            ))
+            Err(crate::buffer_pool::Exhausted::error())
         } else {
             Err(io::Error::from_raw_os_error(-result))
         }
