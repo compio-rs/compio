@@ -1,4 +1,4 @@
-use std::net::Ipv6Addr;
+use std::{cell::Cell, net::Ipv6Addr, rc::Rc};
 
 use compio_buf::{IntoInner, IoBufMutExt};
 use compio_io::{
@@ -8,6 +8,35 @@ use compio_io::{
 use compio_net::{TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream};
 use compio_runtime::{BufferPoolBuilder, StreamExt as _};
 use futures_util::{StreamExt, TryStreamExt};
+
+/// A task waiting on a multi stream is dropped with the runtime, so the stream
+/// must not keep the runtime alive.
+#[test]
+fn test_udp_recv_msg_multi_dropped_with_runtime() {
+    struct Sentinel(Rc<Cell<bool>>);
+
+    impl Drop for Sentinel {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    let dropped = Rc::new(Cell::new(false));
+    let sentinel = Sentinel(dropped.clone());
+    let rt = compio_runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let socket = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        compio_runtime::spawn(async move {
+            let _sentinel = sentinel;
+            let mut stream = std::pin::pin!(socket.recv_msg_multi(0));
+            stream.next().await;
+        })
+        .detach();
+        compio_runtime::yield_now().await;
+    });
+    drop(rt);
+    assert!(dropped.get());
+}
 
 #[compio_macros::test]
 async fn test_tcp_read_buffer_pool() {

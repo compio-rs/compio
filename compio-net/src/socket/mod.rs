@@ -318,11 +318,14 @@ impl Socket {
         flags: RecvFlags,
     ) -> impl Stream<Item = io::Result<BufferRef>> {
         let fd = self.to_shared_fd();
-        let rt = Runtime::current();
+        // The runtime is looked up when polled: a `Runtime` held by a task
+        // stops the runtime from dropping its tasks.
         SubmitMultiStream::new(move || {
-            let buffer_pool = rt.current_buffer_pool()?;
-            let op = RecvMulti::new(fd.clone(), &buffer_pool, len, flags)?;
-            Ok(rt.submit_multi(op).into_managed(buffer_pool))
+            Runtime::with_current(|rt| {
+                let buffer_pool = rt.current_buffer_pool()?;
+                let op = RecvMulti::new(fd.clone(), &buffer_pool, len, flags)?;
+                Ok(rt.submit_multi(op).into_managed(buffer_pool))
+            })
         })
     }
 
@@ -418,11 +421,13 @@ impl Socket {
         flags: RecvFlags,
     ) -> impl Stream<Item = io::Result<RecvFromMultiResult>> {
         let fd = self.to_shared_fd();
-        let rt = Runtime::current();
+        // See `recv_multi`.
         SubmitMultiStream::new(move || {
-            let buffer_pool = rt.current_buffer_pool()?;
-            let op = RecvFromMulti::new(fd.clone(), &buffer_pool, flags)?;
-            Ok(rt.submit_multi(op).into_managed(buffer_pool))
+            Runtime::with_current(|rt| {
+                let buffer_pool = rt.current_buffer_pool()?;
+                let op = RecvFromMulti::new(fd.clone(), &buffer_pool, flags)?;
+                Ok(rt.submit_multi(op).into_managed(buffer_pool))
+            })
         })
     }
 
@@ -492,24 +497,26 @@ impl Socket {
         max_batch: usize,
     ) -> impl Stream<Item = io::Result<RecvMsgMultiResult>> {
         let fd = self.to_shared_fd();
-        let rt = Runtime::current();
+        // See `recv_multi`.
         let submit = {
-            let (fd, rt) = (fd.clone(), rt.clone());
+            let fd = fd.clone();
             move || {
-                let (fd, rt) = (fd.clone(), rt.clone());
+                let fd = fd.clone();
                 SubmitMultiStream::new(move || {
-                    let buffer_pool = rt.current_buffer_pool()?;
-                    let op = RecvMsgMulti::new(fd.clone(), &buffer_pool, control_len, flags)?;
-                    io::Result::Ok(
-                        rt.submit_multi(op)
-                            .into_managed_with(buffer_pool, control_len),
-                    )
+                    Runtime::with_current(|rt| {
+                        let buffer_pool = rt.current_buffer_pool()?;
+                        let op = RecvMsgMulti::new(fd.clone(), &buffer_pool, control_len, flags)?;
+                        io::Result::Ok(
+                            rt.submit_multi(op)
+                                .into_managed_with(buffer_pool, control_len),
+                        )
+                    })
                 })
             }
         };
         #[cfg(windows)]
         {
-            _ = (rt, max_batch);
+            _ = max_batch;
             submit()
         }
         // A pool popped in user space receives batches when the socket is
@@ -517,12 +524,14 @@ impl Socket {
         #[cfg(unix)]
         {
             let batch = move || {
-                let pool = rt.current_buffer_pool()?;
-                io::Result::Ok(
-                    rt.recv_batch(fd.clone(), pool, move |fd, pool, max, ready| {
-                        recv_msg_batch(fd, pool, control_len, flags, max.min(max_batch), ready)
-                    }),
-                )
+                Runtime::with_current(|rt| {
+                    let pool = rt.current_buffer_pool()?;
+                    io::Result::Ok(
+                        rt.recv_batch(fd.clone(), pool, move |fd, pool, max, ready| {
+                            recv_msg_batch(fd, pool, control_len, flags, max.min(max_batch), ready)
+                        }),
+                    )
+                })
             };
             RecvMsgMultiStream {
                 batch,
