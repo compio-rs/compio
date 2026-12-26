@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.2](https://github.com/compio-rs/compio/compare/compio-signal-v0.10.1...compio-signal-v0.10.2) - 2026-12-26
+
+### Fixed
+
+- *(signal)* roll back unix handler slab entry on registration error ([#1257](https://github.com/compio-rs/compio/pull/1257))
+
+### Other
+
+- *(deps)* bump rust-toolchain ([#1117](https://github.com/compio-rs/compio/pull/1117))
+
 ## 0.10.1 - 2026-09-27
 
 ### Other

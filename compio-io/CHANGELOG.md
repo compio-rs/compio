@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0-beta.3](https://github.com/compio-rs/compio/compare/compio-io-v0.11.0-beta.2...compio-io-v0.11.0-beta.3) - 2026-12-26
+
+### Fixed
+
+- *(io)* [**breaking**] manage compat stream futures by ownership transfer ([#1230](https://github.com/compio-rs/compio/pull/1230))
+- *(io)* yield nothing for an empty control buffer ([#1222](https://github.com/compio-rs/compio/pull/1222))
+- *(io)* reject oversized ancillary messages before encoding ([#1225](https://github.com/compio-rs/compio/pull/1225))
+- *(io)* possible buffer length overflow ([#1210](https://github.com/compio-rs/compio/pull/1210))
+- *(io)* no panic in Buffer ([#1190](https://github.com/compio-rs/compio/pull/1190))
+
 ## 0.11.0-beta.2 - 2026-11-29
 
 ### Added

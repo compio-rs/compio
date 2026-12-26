@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0-beta.3](https://github.com/compio-rs/compio/compare/compio-quic-v0.9.0-beta.2...compio-quic-v0.9.0-beta.3) - 2026-12-26
+
+### Added
+
+- *(quic)* add Connection::recv_datagrams ([#1254](https://github.com/compio-rs/compio/pull/1254))
+- *(quic)* re-export RttEstimator, TransportError and rustls ([#1255](https://github.com/compio-rs/compio/pull/1255))
+- *(quic)* [**breaking**] update h3 to 0.0.9, h3-datagram to 0.0.3 ([#1234](https://github.com/compio-rs/compio/pull/1234))
+- *(ws,quic,tls)* [**breaking**] remove deprecated ring ([#1185](https://github.com/compio-rs/compio/pull/1185))
+
+### Changed
+
+- *(quic)* rework endpoint driver and shutdown ([#1247](https://github.com/compio-rs/compio/pull/1247))
+- *(quic)* drive connection sequentially and pipeline transmits ([#1240](https://github.com/compio-rs/compio/pull/1240))
+- [**breaking**] blocking pool ([#1201](https://github.com/compio-rs/compio/pull/1201))
+
+### Fixed
+
+- *(quic)* connection handle lifetimes ([#1259](https://github.com/compio-rs/compio/pull/1259))
+- *(quic)* reserve read_to_end buffers against the written length ([#1260](https://github.com/compio-rs/compio/pull/1260))
+- *(quic)* deduplicate connection waker registrations ([#1249](https://github.com/compio-rs/compio/pull/1249))
+- *(quic)* skip truncated datagrams ([#1244](https://github.com/compio-rs/compio/pull/1244))
+- *(quic)* poll driver sources in a fixed order ([#1218](https://github.com/compio-rs/compio/pull/1218))
+- *(quic)* dropping `closed()` no longer cancels the connection ([#1220](https://github.com/compio-rs/compio/pull/1220))
+- *(quic)* read time from the runtime's clock ([#1221](https://github.com/compio-rs/compio/pull/1221))
+- *(tls,quic,ws)* ignore deprecated warnings from rustls ([#1182](https://github.com/compio-rs/compio/pull/1182))
+
 ## 0.9.0-beta.2 - 2026-11-29
 
 ### Added

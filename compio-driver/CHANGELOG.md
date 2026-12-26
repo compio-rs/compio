@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0-beta.3](https://github.com/compio-rs/compio/compare/compio-driver-v0.13.0-beta.2...compio-driver-v0.13.0-beta.3) - 2026-12-26
+
+### Added
+
+- *(runtime)* [**breaking**] fixed buffer ([#1250](https://github.com/compio-rs/compio/pull/1250))
+- *(driver)* detect ioprio ([#1039](https://github.com/compio-rs/compio/pull/1039))
+- *(driver)* add proactor-owned fixed buffer pools and fixed I/O ([#1237](https://github.com/compio-rs/compio/pull/1237))
+- *(driver,iour)* expose IORING_CQE_F_BUF_MORE through Extra ([#1142](https://github.com/compio-rs/compio/pull/1142))
+- *(driver/iour)* expose the remaining io-uring setup flags ([#1198](https://github.com/compio-rs/compio/pull/1198))
+- *(driver)* unbounded asyncify
+- *(ws,quic,tls)* [**breaking**] remove deprecated ring ([#1185](https://github.com/compio-rs/compio/pull/1185))
+
+### Changed
+
+- [**breaking**] blocking pool ([#1201](https://github.com/compio-rs/compio/pull/1201))
+
+### Fixed
+
+- *(driver)* hand SharedFd off from its last holder ([#1258](https://github.com/compio-rs/compio/pull/1258))
+- *(driver)* fix buffer pool bounds, set_capacity truncation, and ring aliasing ([#1245](https://github.com/compio-rs/compio/pull/1245))
+- *(driver)* reject a foreign Extra before queueing the io_uring SQE ([#1136](https://github.com/compio-rs/compio/pull/1136))
+- *(driver)* reject an Extra created for another driver type ([#1235](https://github.com/compio-rs/compio/pull/1235))
+- *(driver)* make the buffer ring tail a real atomic ([#1134](https://github.com/compio-rs/compio/pull/1134))
+- *(driver)* forward polling completions in fused operations ([#1202](https://github.com/compio-rs/compio/pull/1202))
+- *(driver)* free buffer pool allocations when BufControl::new fails ([#1200](https://github.com/compio-rs/compio/pull/1200))
+- *(runtime)* prune expired cancellation registrations ([#1193](https://github.com/compio-rs/compio/pull/1193))
+- *(driver/iour)* run deferred completions during notified polls ([#1196](https://github.com/compio-rs/compio/pull/1196))
+
+### Other
+
+- *(driver)* cap IOCP batches at 16 ([#1215](https://github.com/compio-rs/compio/pull/1215))
+- *(driver,polling)* remove unnecessary allocation during poll ([#1209](https://github.com/compio-rs/compio/pull/1209))
+- *(driver/iour)* avoid redundant key borrows on submission and completion ([#1208](https://github.com/compio-rs/compio/pull/1208))
+- *(driver,iour)* build and push SQEs inside the monomorphized carrier ([#1156](https://github.com/compio-rs/compio/pull/1156))
+- *(driver/iour)* skip empty enters on notified polls ([#1197](https://github.com/compio-rs/compio/pull/1197))
+- *(deps)* update windows-sys requirement from 0.61.0 to 0.101.0 ([#1173](https://github.com/compio-rs/compio/pull/1173))
+
 ## 0.13.0-beta.2 - 2026-11-29
 
 ### Added
