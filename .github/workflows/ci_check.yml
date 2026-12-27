@@ -26,16 +26,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'schedule' && '["macos-latest"]' || '["ubuntu-24.04","windows-latest"]') }}
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["ubuntu-24.04-arm"]' || '["ubuntu-24.04","windows-latest"]') }}
     steps:
       - uses: actions/checkout@v6
       - name: Check clippy
+        if: github.event_name != 'schedule'
         shell: bash
         run: |
           cargo clippy --all-features --all-targets -- -Dwarnings
       - name: Check Docs
+        if: github.event_name != 'schedule'
         run: |
           cargo doc --workspace --all-features --no-deps
+      - name: Check macOS
+        if: github.event_name == 'schedule'
+        uses: ./.github/actions/macos
+        with:
+          command: |
+            cargo clippy --all-features --all-targets -- -Dwarnings
+            cargo doc --workspace --all-features --no-deps
 
   check_stub:
     if: github.event_name != 'schedule'

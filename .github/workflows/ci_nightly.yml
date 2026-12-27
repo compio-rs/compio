@@ -79,19 +79,32 @@ jobs:
             features: 'native-tls,rustls,py-dynamic-openssl,compat-all'
           - os: 'windows-11-arm'
             target: 'aarch64-pc-windows-msvc'
-          - os: 'macos-15'
-          - os: 'macos-15'
+          - os: 'ubuntu-24.04-arm'
+            macos: true
+          - os: 'ubuntu-24.04-arm'
+            macos: true
             features: 'sync'
-          - os: 'macos-15'
+          - os: 'ubuntu-24.04-arm'
+            macos: true
             features: 'native-tls,rustls,py-dynamic-openssl,compat-all'
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/test
+        if: ${{ !matrix.setup.macos }}
         with:
           toolchain: ${{ matrix.toolchain }}
           target: ${{ matrix.setup.target }}
           features: ${{ matrix.setup.features }}
           no-default-features: ${{ matrix.setup.no_default_features }}
+      - name: Test macOS with Rust ${{ matrix.toolchain }}
+        if: matrix.setup.macos
+        uses: ./.github/actions/macos
+        with:
+          nextest: 'true'
+          toolchain: ${{ matrix.toolchain != 'nightly' && matrix.toolchain || '' }}
+          command: |
+            TOOLCHAIN='${{ matrix.toolchain }}' TARGET='' FEATURES='${{ matrix.setup.features }}' \
+              NO_DEFAULT_FEATURES=false ASAN=false bash .github/actions/test/run.sh
 
   minimal:
     runs-on: ubuntu-24.04

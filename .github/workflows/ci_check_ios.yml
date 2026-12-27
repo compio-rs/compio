@@ -5,7 +5,7 @@ on:
 
 jobs:
   check_ios:
-    runs-on: macos-latest
+    runs-on: ubuntu-24.04-arm
     strategy:
       fail-fast: false
       matrix:
@@ -14,9 +14,9 @@ jobs:
           - aarch64-apple-ios-macabi
     steps:
       - uses: actions/checkout@v6
-      - name: Setup target
-        run: rustup target add ${{ matrix.target }}
       - name: Check clippy
-        shell: bash
-        run: |
-          cargo clippy --target ${{ matrix.target }} --all-features --all-targets -- -Dwarnings
+        uses: ./.github/actions/macos
+        with:
+          command: |
+            rustup target add ${{ matrix.target }}
+            cargo clippy --target ${{ matrix.target }} --all-features --all-targets -- -Dwarnings
