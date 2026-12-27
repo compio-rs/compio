@@ -13,14 +13,20 @@ use compio_driver::{
     op::{RecvFlags, RecvMsgMultiResult, SendFlags, SendMsgZc, SendVectoredZc, SendZc},
 };
 use compio_io::{
-    AsyncRead, AsyncReadManaged, AsyncReadMulti, AsyncWrite, AsyncWriteZerocopy,
-    ancillary::{
-        AsyncReadAncillary, AsyncReadAncillaryManaged, AsyncReadAncillaryMulti,
-        AsyncWriteAncillary, AsyncWriteAncillaryZerocopy, ReturnFlags,
-    },
+    AsyncRead, AsyncWrite,
+    ancillary::{AsyncReadAncillary, AsyncWriteAncillary, ReturnFlags},
     util::Splittable,
 };
-use compio_runtime::{Runtime, fd::PollFd};
+use compio_runtime::{
+    Runtime,
+    fd::PollFd,
+    io::{
+        AsyncReadManaged, AsyncReadMulti, AsyncWriteZerocopy,
+        ancillary::{
+            AsyncReadAncillaryManaged, AsyncReadAncillaryMulti, AsyncWriteAncillaryZerocopy,
+        },
+    },
+};
 use futures_util::{Stream, StreamExt, stream::FusedStream};
 use socket2::{Protocol, SockAddr, Socket as Socket2, Type};
 
@@ -493,29 +499,25 @@ impl AsyncRead for &TcpStream {
 }
 
 impl AsyncReadManaged for TcpStream {
-    type Buffer = BufferRef;
-
-    async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
+    async fn read_managed(&mut self, len: usize) -> io::Result<Option<BufferRef>> {
         (&*self).read_managed(len).await
     }
 }
 
 impl AsyncReadManaged for &TcpStream {
-    type Buffer = BufferRef;
-
-    async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
+    async fn read_managed(&mut self, len: usize) -> io::Result<Option<BufferRef>> {
         self.inner.recv_managed(len, RecvFlags::empty()).await
     }
 }
 
 impl AsyncReadMulti for TcpStream {
-    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<Self::Buffer>> {
+    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<BufferRef>> {
         self.inner.recv_multi(len, RecvFlags::empty())
     }
 }
 
 impl AsyncReadMulti for &TcpStream {
-    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<Self::Buffer>> {
+    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<BufferRef>> {
         self.inner.recv_multi(len, RecvFlags::empty())
     }
 }
@@ -572,7 +574,7 @@ impl AsyncReadAncillaryManaged for TcpStream {
         &mut self,
         len: usize,
         control: C,
-    ) -> io::Result<Option<(Self::Buffer, C, ReturnFlags)>> {
+    ) -> io::Result<Option<(BufferRef, C, ReturnFlags)>> {
         (&*self).read_managed_with_ancillary(len, control).await
     }
 }
@@ -583,7 +585,7 @@ impl AsyncReadAncillaryManaged for &TcpStream {
         &mut self,
         len: usize,
         control: C,
-    ) -> io::Result<Option<(Self::Buffer, C, ReturnFlags)>> {
+    ) -> io::Result<Option<(BufferRef, C, ReturnFlags)>> {
         self.inner
             .recv_msg_managed(len, control, RecvFlags::empty())
             .await

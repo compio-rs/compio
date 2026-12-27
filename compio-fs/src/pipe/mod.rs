@@ -7,7 +7,8 @@ use compio_driver::{
     BufferRef, impl_raw_fd,
     op::{OFlags, Pipe},
 };
-use compio_io::{AsyncRead, AsyncReadManaged, AsyncReadMulti, AsyncWrite};
+use compio_io::{AsyncRead, AsyncWrite};
+use compio_runtime::io::{AsyncReadManaged, AsyncReadMulti};
 use futures_util::Stream;
 use rustix::fs::{fcntl_getfl, fcntl_setfl};
 
@@ -504,29 +505,25 @@ impl AsyncRead for &Receiver {
 }
 
 impl AsyncReadManaged for Receiver {
-    type Buffer = BufferRef;
-
-    async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
+    async fn read_managed(&mut self, len: usize) -> io::Result<Option<BufferRef>> {
         (&*self).read_managed(len).await
     }
 }
 
 impl AsyncReadManaged for &Receiver {
-    type Buffer = BufferRef;
-
-    async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
+    async fn read_managed(&mut self, len: usize) -> io::Result<Option<BufferRef>> {
         (&self.file.inner).read_managed(len).await
     }
 }
 
 impl AsyncReadMulti for Receiver {
-    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<Self::Buffer>> {
+    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<BufferRef>> {
         self.file.inner.read_multi(len)
     }
 }
 
 impl AsyncReadMulti for &Receiver {
-    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<Self::Buffer>> {
+    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<BufferRef>> {
         self.file.inner.read_multi_shared(len)
     }
 }

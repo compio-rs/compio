@@ -9,9 +9,13 @@
 //! ```
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
+#![cfg_attr(feature = "allocator_api", feature(allocator_api))]
 #![cfg_attr(feature = "current_thread_id", feature(current_thread_id))]
 #![cfg_attr(feature = "read_buf", feature(read_buf, core_io_borrowed_buf))]
+// This is OK as we're thread-per-core and don't need `Send` or other auto trait on anonymous future
+#![allow(async_fn_in_trait)]
 #![allow(unused_features)]
+#![allow(stable_features)]
 #![warn(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 #![doc(
@@ -28,6 +32,7 @@ mod future;
 mod waker;
 
 pub mod fd;
+pub mod io;
 
 #[cfg(feature = "time")]
 pub mod time;
@@ -37,7 +42,6 @@ use std::{
     collections::HashSet,
     fmt::Debug,
     future::Future,
-    io,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     rc::Rc,
     sync::Arc,
@@ -120,7 +124,7 @@ impl Debug for Runtime {
 
 impl Runtime {
     /// Create [`Runtime`] with default config.
-    pub fn new() -> io::Result<Self> {
+    pub fn new() -> std::io::Result<Self> {
         Self::builder().build()
     }
 
@@ -340,7 +344,7 @@ impl Runtime {
     ///
     /// You only need this when authoring your own high-level APIs. High-level
     /// resources in this crate are attached automatically.
-    pub fn attach(&self, fd: RawFd) -> io::Result<()> {
+    pub fn attach(&self, fd: RawFd) -> std::io::Result<()> {
         self.driver.borrow_mut().attach(fd)
     }
 
@@ -409,7 +413,7 @@ impl Runtime {
         match self.driver.borrow_mut().poll(timeout) {
             Ok(()) => {}
             Err(e) => match e.kind() {
-                io::ErrorKind::TimedOut | io::ErrorKind::Interrupted => {
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted => {
                     debug!("expected error: {e}");
                 }
                 _ => panic!("{e:?}"),
@@ -424,7 +428,7 @@ impl Runtime {
     ///
     /// This will lazily initialize the pool at the first time it's accessed,
     /// and future access to the pool will be cheap and infallible.
-    pub fn buffer_pool(&self) -> io::Result<BufferPool> {
+    pub fn buffer_pool(&self) -> std::io::Result<BufferPool> {
         self.driver.borrow_mut().buffer_pool()
     }
 
@@ -432,7 +436,7 @@ impl Runtime {
     /// before calling [`block_on`](Self::block_on).
     ///
     /// See [`ProactorBuilder::r_disabled`] and [`Proactor::enable_rings`].
-    pub fn enable_rings(&self) -> io::Result<()> {
+    pub fn enable_rings(&self) -> std::io::Result<()> {
         self.driver.borrow_mut().enable_rings()
     }
 
@@ -442,7 +446,7 @@ impl Runtime {
     /// [`Unsupported`] io error on all other drivers.
     ///
     /// [`Unsupported`]: std::io::ErrorKind::Unsupported
-    pub fn register_files(&self, fds: &[RawFd]) -> io::Result<()> {
+    pub fn register_files(&self, fds: &[RawFd]) -> std::io::Result<()> {
         self.driver.borrow_mut().register_files(fds)
     }
 
@@ -452,7 +456,7 @@ impl Runtime {
     /// [`Unsupported`] io error on all other drivers.
     ///
     /// [`Unsupported`]: std::io::ErrorKind::Unsupported
-    pub fn unregister_files(&self) -> io::Result<()> {
+    pub fn unregister_files(&self) -> std::io::Result<()> {
         self.driver.borrow_mut().unregister_files()
     }
 
@@ -465,7 +469,7 @@ impl Runtime {
     /// [`FutureExt::with_personality`].
     ///
     /// [`Unsupported`]: std::io::ErrorKind::Unsupported
-    pub fn register_personality(&self) -> io::Result<u16> {
+    pub fn register_personality(&self) -> std::io::Result<u16> {
         self.driver.borrow_mut().register_personality()
     }
 
@@ -475,7 +479,7 @@ impl Runtime {
     /// [`Unsupported`] io error on all other drivers.
     ///
     /// [`Unsupported`]: std::io::ErrorKind::Unsupported
-    pub fn unregister_personality(&self, personality: u16) -> io::Result<()> {
+    pub fn unregister_personality(&self, personality: u16) -> std::io::Result<()> {
         self.driver.borrow_mut().unregister_personality(personality)
     }
 }
@@ -589,7 +593,7 @@ impl RuntimeBuilder {
     }
 
     /// Build [`Runtime`].
-    pub fn build(&self) -> io::Result<Runtime> {
+    pub fn build(&self) -> std::io::Result<Runtime> {
         let RuntimeBuilder {
             proactor_builder,
             thread_affinity,
@@ -733,7 +737,7 @@ pub fn submit_multi<T: OpCode + 'static>(op: T) -> SubmitMulti<T> {
 /// by [`Runtime::with_current`].
 ///
 /// [`Unsupported`]: std::io::ErrorKind::Unsupported
-pub fn register_files(fds: &[RawFd]) -> io::Result<()> {
+pub fn register_files(fds: &[RawFd]) -> std::io::Result<()> {
     Runtime::with_current(|r| r.register_files(fds))
 }
 
@@ -749,6 +753,6 @@ pub fn register_files(fds: &[RawFd]) -> io::Result<()> {
 /// by [`Runtime::with_current`].
 ///
 /// [`Unsupported`]: std::io::ErrorKind::Unsupported
-pub fn unregister_files() -> io::Result<()> {
+pub fn unregister_files() -> std::io::Result<()> {
     Runtime::with_current(|r| r.unregister_files())
 }

@@ -10,8 +10,11 @@ use compio_driver::{
     AsFd, AsRawFd, BorrowedFd, BufferRef, OpCode, OpType, RawFd, ResultTakeBuffer, SharedFd,
     op::{BufResultExt, Read as OpRead, ReadManaged, Write as OpWrite},
 };
-use compio_io::{AsyncRead, AsyncReadManaged, AsyncReadMulti, AsyncWrite};
-use compio_runtime::Runtime;
+use compio_io::{AsyncRead, AsyncWrite};
+use compio_runtime::{
+    Runtime,
+    io::{AsyncReadManaged, AsyncReadMulti},
+};
 use futures_util::{Stream, StreamExt};
 use windows_sys::Win32::System::IO::OVERLAPPED;
 
@@ -163,17 +166,13 @@ impl AsyncRead for Stdin {
 }
 
 impl AsyncReadManaged for Stdin {
-    type Buffer = BufferRef;
-
-    async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
+    async fn read_managed(&mut self, len: usize) -> io::Result<Option<BufferRef>> {
         (&*self).read_managed(len).await
     }
 }
 
 impl AsyncReadManaged for &Stdin {
-    type Buffer = BufferRef;
-
-    async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
+    async fn read_managed(&mut self, len: usize) -> io::Result<Option<BufferRef>> {
         let runtime = Runtime::current();
         let buffer_pool = runtime.buffer_pool()?;
         if self.isatty {
@@ -188,14 +187,14 @@ impl AsyncReadManaged for &Stdin {
 }
 
 impl AsyncReadMulti for Stdin {
-    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<Self::Buffer>> {
+    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<BufferRef>> {
         futures_util::stream::once(self.read_managed(len))
             .filter_map(|res| std::future::ready(res.transpose()))
     }
 }
 
 impl AsyncReadMulti for &Stdin {
-    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<Self::Buffer>> {
+    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<BufferRef>> {
         futures_util::stream::once(self.read_managed(len))
             .filter_map(|res| std::future::ready(res.transpose()))
     }

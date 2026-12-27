@@ -11,8 +11,8 @@ use compio_driver::{
     op::{BufResultExt, Read, ReadManaged, Write},
     syscall,
 };
-use compio_io::{AsyncRead, AsyncReadManaged, AsyncWrite};
-use compio_runtime::Runtime;
+use compio_io::{AsyncRead, AsyncWrite};
+use compio_runtime::{Runtime, io::AsyncReadManaged};
 use windows_sys::Win32::System::{IO::OVERLAPPED, Threading::GetExitCodeProcess};
 
 use crate::{ChildStderr, ChildStdin, ChildStdout};
@@ -66,9 +66,7 @@ impl AsyncRead for ChildStdout {
 }
 
 impl AsyncReadManaged for ChildStdout {
-    type Buffer = BufferRef;
-
-    async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
+    async fn read_managed(&mut self, len: usize) -> io::Result<Option<BufferRef>> {
         let fd = self.to_shared_fd();
         let res = Runtime::with_current(|rt| {
             let buffer_pool = rt.buffer_pool()?;
@@ -90,9 +88,7 @@ impl AsyncRead for ChildStderr {
 }
 
 impl AsyncReadManaged for ChildStderr {
-    type Buffer = BufferRef;
-
-    async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
+    async fn read_managed(&mut self, len: usize) -> io::Result<Option<BufferRef>> {
         let fd = self.to_shared_fd();
         let res = Runtime::with_current(|rt| {
             let buffer_pool = rt.buffer_pool()?;

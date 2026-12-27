@@ -5,7 +5,7 @@ use compio_driver::{
     AsFd, AsRawFd, BorrowedFd, BufferRef, RawFd, SharedFd, ToSharedFd,
     op::{BufResultExt, Read, ReadManaged, ReadMulti, ResultTakeBuffer, Write},
 };
-use compio_io::{AsyncRead, AsyncReadManaged, AsyncReadMulti, AsyncWrite, util::Splittable};
+use compio_io::{AsyncRead, AsyncWrite, util::Splittable};
 use futures_util::Stream;
 #[cfg(unix)]
 use {
@@ -13,7 +13,10 @@ use {
     compio_driver::op::{ReadVectored, WriteVectored},
 };
 
-use crate::{Attacher, Runtime, SubmitMultiStream};
+use crate::{
+    Attacher, Runtime, SubmitMultiStream,
+    io::{AsyncReadManaged, AsyncReadMulti},
+};
 
 #[cfg(windows)]
 mod windows;
@@ -81,17 +84,13 @@ impl<T: AsFd + 'static> AsyncRead for &AsyncFd<T> {
 }
 
 impl<T: AsFd + 'static> AsyncReadManaged for AsyncFd<T> {
-    type Buffer = BufferRef;
-
-    async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
+    async fn read_managed(&mut self, len: usize) -> io::Result<Option<BufferRef>> {
         (&*self).read_managed(len).await
     }
 }
 
 impl<T: AsFd + 'static> AsyncReadManaged for &AsyncFd<T> {
-    type Buffer = BufferRef;
-
-    async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
+    async fn read_managed(&mut self, len: usize) -> io::Result<Option<BufferRef>> {
         let runtime = Runtime::current();
         let fd = self.to_shared_fd();
         let op = ReadManaged::new(fd, &runtime.buffer_pool()?, len)?;
@@ -111,14 +110,14 @@ impl<T: AsFd + 'static> AsyncFd<T> {
 }
 
 impl<T: AsFd + 'static> AsyncReadMulti for AsyncFd<T> {
-    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<Self::Buffer>> {
+    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<BufferRef>> {
         let fd = self.to_shared_fd();
         read_multi(fd, len)
     }
 }
 
 impl<T: AsFd + 'static> AsyncReadMulti for &AsyncFd<T> {
-    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<Self::Buffer>> {
+    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<BufferRef>> {
         let fd = self.to_shared_fd();
         read_multi(fd, len)
     }
