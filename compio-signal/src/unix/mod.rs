@@ -31,7 +31,12 @@ fn register(sig: Signal, event: &Event) -> io::Result<usize> {
     let mut new = Slab::clone(&*guard);
     let key = new.insert((sig, handle));
     guard.store(new);
-    unsafe { signal::signal(sig, SigHandler::Handler(signal_handler)) }?;
+    if let Err(err) = unsafe { signal::signal(sig, SigHandler::Handler(signal_handler)) } {
+        let mut rollback = Slab::clone(&*guard);
+        rollback.remove(key);
+        guard.store(rollback);
+        return Err(err.into());
+    }
 
     Ok(key)
 }
@@ -41,12 +46,11 @@ fn unregister(sig: Signal, key: usize) -> io::Result<()> {
     let mut new = Slab::clone(&*handler);
     new.remove(key);
     let need_uninit = new.iter().all(|(_, (s, _))| *s != sig);
+    handler.store(new);
 
     if need_uninit {
         unsafe { signal::signal(sig, SigHandler::SigDfl) }?;
     }
-
-    handler.store(new);
 
     Ok(())
 }
@@ -92,4 +96,17 @@ pub async fn signal(sig: i32) -> io::Result<()> {
     let fd = SignalListener::new(sig)?;
     fd.wait().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn register_uncatchable_signal_does_not_leak_handler() {
+        let before = HANDLER.read().len();
+        let err = SignalListener::new(Signal::SIGKILL as i32).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(HANDLER.read().len(), before);
+    }
 }

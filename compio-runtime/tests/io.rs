@@ -109,7 +109,7 @@ fn fixed_traits_accept_any_fixed_buf_and_cursor() {
         .fixed_pool(FixedPool::builder().count(2).buffer_len(16))
         .build()
         .unwrap();
-    let mut buf = driver.fixed_buf().unwrap();
+    let mut buf = driver.try_fixed_buf().unwrap().unwrap();
     buf.extend_from_slice(b"ab").unwrap();
 
     let rt = Runtime::new().unwrap();

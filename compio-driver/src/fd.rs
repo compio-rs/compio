@@ -3,13 +3,11 @@ use std::os::fd::FromRawFd;
 #[cfg(windows)]
 use std::os::windows::io::{FromRawHandle, FromRawSocket, RawHandle, RawSocket};
 use std::{
-    future::{Future, poll_fn},
+    future::poll_fn,
     mem::ManuallyDrop,
     ops::Deref,
     panic::RefUnwindSafe,
-    ptr,
-    sync::atomic::Ordering,
-    task::Poll,
+    task::{Context, Poll},
 };
 
 use crate::{AsFd, AsRawFd, BorrowedFd, RawFd};
@@ -23,22 +21,65 @@ cfg_select! {
     }
 }
 
-use sync::{atomic::AtomicBool, shared::Shared, waker_slot::WakerSlot};
+use sync::{mutex_blocking::Mutex, shared::Shared, waker_slot::WakerSlot};
 
 #[derive(Debug)]
 struct Inner<T> {
     fd: T,
-    // whether there is a future waiting
-    waits: AtomicBool,
-    waker: WakerSlot,
+    // The waiting `take`, which the last holder hands the fd to.
+    taker: Mutex<Option<Shared<Handoff<T>>>>,
+}
+
+impl<T> Inner<T> {
+    /// Registers `handoff` unless another `take` is still waiting.
+    fn register(&self, handoff: &Shared<Handoff<T>>) -> bool {
+        let mut taker = self.taker.lock();
+        // A waiting `take` holds the other reference to its handoff.
+        if taker
+            .as_ref()
+            .is_some_and(|taker| Shared::strong_count(taker) > 1)
+        {
+            return false;
+        }
+        *taker = Some(handoff.clone());
+        true
+    }
 }
 
 impl<T> RefUnwindSafe for Inner<T> {}
 
+#[derive(Debug)]
+struct Handoff<T> {
+    fd: Mutex<Option<T>>,
+    waker: WakerSlot,
+}
+
+impl<T> Handoff<T> {
+    fn new() -> Self {
+        Self {
+            fd: Mutex::new(None),
+            waker: WakerSlot::new(),
+        }
+    }
+
+    fn send(&self, fd: T) {
+        *self.fd.lock() = Some(fd);
+        self.waker.wake();
+    }
+
+    fn poll_recv(&self, cx: &mut Context<'_>) -> Poll<T> {
+        if let Some(fd) = self.fd.lock().take() {
+            return Poll::Ready(fd);
+        }
+        self.waker.register(cx.waker());
+        self.fd.lock().take().map_or(Poll::Pending, Poll::Ready)
+    }
+}
+
 /// A shared fd. It is passed to the operations to make sure the fd won't be
 /// closed before the operations complete.
 #[derive(Debug)]
-pub struct SharedFd<T>(Shared<Inner<T>>);
+pub struct SharedFd<T>(ManuallyDrop<Shared<Inner<T>>>);
 
 impl<T: AsFd> SharedFd<T> {
     /// Create the shared fd from an owned fd.
@@ -53,62 +94,50 @@ impl<T> SharedFd<T> {
     /// # Safety
     /// * T should own the fd.
     pub unsafe fn new_unchecked(fd: T) -> Self {
-        Self(Shared::new(Inner {
+        Self(ManuallyDrop::new(Shared::new(Inner {
             fd,
-            waits: AtomicBool::new(false),
-            waker: WakerSlot::new(),
-        }))
+            taker: Mutex::new(None),
+        })))
     }
 
-    fn into_inner(self) -> Shared<Inner<T>> {
-        let this = ManuallyDrop::new(self);
-        // SAFETY: `this` is not dropped here.
-        unsafe { ptr::read(&this.0) }
+    fn into_shared(self) -> Shared<Inner<T>> {
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: `this` is never dropped, so the field is taken only once.
+        unsafe { ManuallyDrop::take(&mut this.0) }
     }
 
     /// Try to take the inner owned fd.
     pub fn try_unwrap(self) -> Result<T, Self> {
-        let inner = self.into_inner();
-        Shared::try_unwrap(inner).map(|t| t.fd).map_err(|i| Self(i))
+        Shared::try_unwrap(self.into_shared())
+            .map(|inner| inner.fd)
+            .map_err(|shared| Self(ManuallyDrop::new(shared)))
     }
 
-    /// Wait and take the inner owned fd.
-    pub fn take(self) -> impl Future<Output = Option<T>> {
-        let inner = self.into_inner();
-
-        async move {
-            if !inner.waits.swap(true, Ordering::AcqRel) {
-                let mut inner = Some(inner);
-                poll_fn(move |cx| {
-                    let i = inner.take().unwrap();
-                    let this = match Shared::try_unwrap(i) {
-                        Ok(fd) => return Poll::Ready(Some(fd.fd)),
-                        Err(this) => this,
-                    };
-
-                    this.waker.register(cx.waker());
-
-                    match Shared::try_unwrap(this) {
-                        Ok(fd) => Poll::Ready(Some(fd.fd)),
-                        Err(tt) => {
-                            inner = Some(tt);
-                            Poll::Pending
-                        }
-                    }
-                })
-                .await
-            } else {
-                None
-            }
+    /// Wait and take the inner owned fd. Returns `None` if another `take` is
+    /// already waiting.
+    pub async fn take(self) -> Option<T> {
+        let handoff = Shared::new(Handoff::new());
+        if !self.0.register(&handoff) {
+            return None;
         }
+        if let Some(inner) = Shared::into_inner(self.into_shared()) {
+            return Some(inner.fd);
+        }
+        Some(poll_fn(|cx| handoff.poll_recv(cx)).await)
     }
 }
 
 impl<T> Drop for SharedFd<T> {
     fn drop(&mut self) {
-        // It's OK to wake multiple times.
-        if Shared::strong_count(&self.0) == 2 && self.0.waits.load(Ordering::Acquire) {
-            self.0.waker.wake()
+        // SAFETY: the field is not used after this.
+        let shared = unsafe { ManuallyDrop::take(&mut self.0) };
+        if let Some(inner) = Shared::into_inner(shared) {
+            let taker = inner.taker.lock().take();
+            if let Some(handoff) = taker {
+                // If the `take` was cancelled, the fd is dropped with the
+                // handoff.
+                handoff.send(inner.fd);
+            }
         }
     }
 }

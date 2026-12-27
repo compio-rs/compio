@@ -53,19 +53,19 @@ mod buffer_pool;
 pub use buffer_pool::{BufferPool, BufferRef};
 
 mod fixed_pool;
-pub use fixed_pool::{FixedBuf, FixedPool, FixedPoolBuilder, FixedRef};
+pub use fixed_pool::{FixedBuf, FixedBufWaiter, FixedPool, FixedPoolBuilder, FixedRef};
 
 use crate::{
     buffer_alloc::BufferAlloc, buffer_pool::BufferPoolState, fixed_pool::FixedPoolState,
     key::ErasedKey, panic::resume_unwind_io, sys::op::OpCodeFlag,
 };
 
-/// The return type of [`Proactor::push`].
+/// An operation that is pending or has completed immediately.
 #[derive(Debug)]
 pub enum PushEntry<K, R> {
-    /// The operation is pushed to the submission queue.
+    /// The handle to a pending operation.
     Pending(K),
-    /// The operation is ready and returns.
+    /// The result of the operation.
     Ready(R),
 }
 
@@ -494,14 +494,35 @@ impl Proactor {
         self.fixed_pool.init(&mut self.driver, pool)
     }
 
-    /// Take an empty fixed buffer. The first call initializes a configured
-    /// pool, retrying on subsequent calls if initialization fails.
+    /// Take an empty fixed buffer without waiting.
+    ///
+    /// Returns `Ok(None)` if all slots are in use. Use [`Self::fixed_buf`]
+    /// to register a waker instead. Dropping a buffer returns it to the pool.
+    ///
+    /// # Errors
     ///
     /// Returns [`io::ErrorKind::NotFound`] if no pool was configured or
-    /// registered, or [`io::ErrorKind::ResourceBusy`] if all slots are in use.
-    /// Dropping the buffer returns it to the pool.
-    pub fn fixed_buf(&mut self) -> io::Result<FixedRef> {
+    /// registered. The first call initializes a configured pool, retrying on
+    /// subsequent calls if initialization fails.
+    pub fn try_fixed_buf(&mut self) -> io::Result<Option<FixedRef>> {
         self.fixed_pool.pop(&mut self.driver)
+    }
+
+    /// Take an empty fixed buffer or register `waker` if all slots are in use.
+    ///
+    /// Keep the returned [`FixedBufWaiter`] and call [`FixedBufWaiter::poll`]
+    /// when woken. Returning a buffer wakes one waiter. Dropping the proactor
+    /// wakes all remaining waiters.
+    ///
+    /// When borrowing the proactor through a guard, use
+    /// [`FixedBufWaiter::checkout`] to release it before cloning `waker`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same configuration and initialization errors as
+    /// [`Self::try_fixed_buf`].
+    pub fn fixed_buf(&mut self, waker: &Waker) -> io::Result<PushEntry<FixedBufWaiter, FixedRef>> {
+        FixedBufWaiter::checkout(self, waker)
     }
 }
 
@@ -959,8 +980,8 @@ impl ProactorBuilder {
     }
 
     /// Configure a separate fixed pool for each proactor. Allocation and
-    /// registration wait until the first call to [`Proactor::fixed_buf`].
-    /// By default no pool is configured.
+    /// registration wait until the first call to [`Proactor::fixed_buf`] or
+    /// [`Proactor::try_fixed_buf`]. By default no pool is configured.
     pub fn fixed_pool(&mut self, builder: &FixedPoolBuilder) -> &mut Self {
         self.fixed_pool = Some(builder.clone());
         self

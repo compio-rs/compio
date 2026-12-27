@@ -125,6 +125,15 @@ impl<T: AsFd + 'static> PollFd<T> {
         }
     }
 
+    // All interests share one wait, which may belong to another interest.
+    pub fn has_read_wait(&self) -> bool {
+        false
+    }
+
+    pub fn has_write_wait(&self) -> bool {
+        false
+    }
+
     pub fn poll_accept_ready(&self, cx: &mut Context) -> Poll<io::Result<()>> {
         self.accept_waker.borrow_mut().replace(cx.waker().clone());
         self.poll_ready(FD_ACCEPT)

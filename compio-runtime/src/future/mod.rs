@@ -40,12 +40,14 @@ fn submit_raw<T: OpCode + 'static>(
 }
 
 mod combinator;
+mod fixed_buf;
 #[allow(clippy::module_inception)]
 mod future;
 mod stream;
 mod yield_now;
 
 pub use combinator::*;
+pub use fixed_buf::FixedBufFuture;
 pub use future::*;
 pub use stream::*;
 pub use yield_now::*;
