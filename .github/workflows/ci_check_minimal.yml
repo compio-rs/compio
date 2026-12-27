@@ -26,14 +26,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'schedule' && '["macos-latest"]' || '["ubuntu-24.04","windows-latest"]') }}
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["ubuntu-24.04-arm"]' || '["ubuntu-24.04","windows-latest"]') }}
     steps:
       - uses: actions/checkout@v6
       - uses: taiki-e/install-action@cargo-no-dev-deps
+        if: github.event_name != 'schedule'
       - name: Check clippy
+        if: github.event_name != 'schedule'
         shell: bash
         run: |
           cargo no-dev-deps -Zminimal-versions clippy --all-features --lib
       - name: Check Docs
+        if: github.event_name != 'schedule'
         run: |
           cargo no-dev-deps -Zminimal-versions doc --workspace --all-features --no-deps
+      - name: Check macOS
+        if: github.event_name == 'schedule'
+        uses: ./.github/actions/macos
+        with:
+          command: |
+            cargo install --locked cargo-no-dev-deps
+            cargo no-dev-deps -Zminimal-versions clippy --all-features --lib
+            cargo no-dev-deps -Zminimal-versions doc --workspace --all-features --no-deps

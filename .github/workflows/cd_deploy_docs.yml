@@ -25,22 +25,23 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact-name: docs-windows
-          - os: macos-latest
+          - os: ubuntu-24.04-arm
             target: aarch64-apple-darwin
             artifact-name: docs-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
 
-      - name: Setup target
-        run: rustup target add ${{ matrix.target }}
-
       - name: Build Documentation for ${{ matrix.target }}
+        if: matrix.target != 'aarch64-apple-darwin'
         shell: bash
-        run: |
-          GIT_SHA=$(git rev-parse --short HEAD)
-          export RUSTDOCFLAGS="-Zunstable-options --enable-index-page --cfg docsrs --crate-version $GIT_SHA"
-          cargo doc --workspace --no-deps --all-features --target ${{ matrix.target }}
+        run: bash .github/scripts/build-docs.sh ${{ matrix.target }}
+
+      - name: Build Darwin documentation
+        if: matrix.target == 'aarch64-apple-darwin'
+        uses: ./.github/actions/macos
+        with:
+          command: bash .github/scripts/build-docs.sh ${{ matrix.target }}
 
       - name: Prepare documentation artifact
         shell: bash

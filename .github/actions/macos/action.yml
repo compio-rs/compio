@@ -1,0 +1,42 @@
+name: Run Rust in macOS
+description: Bootstrap Rust and run CI commands in an iDroid macOS guest on Linux ARM64.
+inputs:
+  command:
+    description: Shell commands to run from the guest workspace.
+    required: true
+  toolchain:
+    description: Override the repository Rust toolchain.
+    default: ''
+  nextest:
+    description: Install the macOS build of cargo-nextest in the guest.
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - uses: owngoal-dev/xcodebuild-linux-action-arm64@77bd7c74a290c1eebfb6f4f64ed63a7158b561f1
+      with:
+        toolchain-extras-asset: ''
+        timeout: '3600'
+        command: |
+          set -e
+          export PATH="$HOME/.cargo/bin:$PATH"
+          export CARGO_TERM_COLOR=always RUST_BACKTRACE=1
+          if [ -n "${SSL_CERT_FILE:-}" ]; then
+            export CARGO_HTTP_SSL_CAINFO="$SSL_CERT_FILE"
+          fi
+          tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/compio-rust.XXXXXX")
+          curl -fsSL https://static.rust-lang.org/rustup/dist/aarch64-apple-darwin/rustup-init -o "$tmp_dir/rustup-init"
+          chmod +x "$tmp_dir/rustup-init"
+          "$tmp_dir/rustup-init" -y --profile minimal --default-toolchain none --no-modify-path
+          toolchain='${{ inputs.toolchain }}'
+          if [ -n "$toolchain" ]; then
+            rustup toolchain install "$toolchain"
+            export RUSTUP_TOOLCHAIN="$toolchain"
+          fi
+          cargo --version
+          if [ '${{ inputs.nextest }}' = true ]; then
+            curl -fsSL https://get.nexte.st/latest/mac -o "$tmp_dir/nextest.tar.gz"
+            tar -xzf "$tmp_dir/nextest.tar.gz" -C "$HOME/.cargo/bin"
+          fi
+          rm -r "$tmp_dir"
+          ${{ inputs.command }}

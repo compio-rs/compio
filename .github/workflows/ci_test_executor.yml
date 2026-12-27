@@ -34,35 +34,27 @@ jobs:
             target: 'x86_64-pc-windows-msvc'
           - os: 'windows-latest'
             target: 'x86_64-pc-windows-gnu'
-        include: ${{ fromJSON(github.event_name == 'schedule' && '[{"setup":{"os":"macos-15"}}]' || '[]') }}
+        include: ${{ fromJSON(github.event_name == 'schedule' && '[{"setup":{"os":"ubuntu-24.04-arm","macos":true}}]' || '[]') }}
     runs-on: ${{ matrix.setup.os }}
     steps:
       - uses: actions/checkout@v6
       - name: Setup miri and rust-src
+        if: ${{ !matrix.setup.macos }}
         run: rustup component add miri rust-src
       - name: Setup target
-        if: ${{ matrix.setup.target }}
+        if: ${{ !matrix.setup.macos && matrix.setup.target }}
         run: rustup target install ${{ matrix.setup.target }}
       - uses: taiki-e/install-action@nextest
+        if: ${{ !matrix.setup.macos }}
       - name: Test loom on ${{ matrix.setup.os }} nightly ${{ matrix.setup.target }}
+        if: ${{ !matrix.setup.macos }}
         shell: bash
-        run: |
-          set -ex
-
-          cargo miri test \
-            -p compio-executor \
-            --test executor
-
-          cargo miri test \
-            -p compio-executor \
-            --features console \
-            --test executor \
-            --test console
-
-          RUSTFLAGS="--cfg loom" \
-          LOOM_LOCATION=1 \
-          LOOM_LOG=info,compio_executor=trace \
-          cargo nextest run \
-            --profile loom \
-            --features enable_log \
-            -p compio-executor
+        run: bash .github/scripts/test-executor.sh
+      - name: Test executor on macOS
+        if: matrix.setup.macos
+        uses: ./.github/actions/macos
+        with:
+          nextest: 'true'
+          command: |
+            rustup component add miri rust-src
+            bash .github/scripts/test-executor.sh
