@@ -211,3 +211,40 @@ async fn compat_ping_pong() {
     let response = ws.next().await.unwrap().unwrap();
     assert!(response.is_close());
 }
+
+#[compio_macros::test]
+async fn stream_terminates_cleanly_after_close_and_peer_drop() {
+    use futures_util::{StreamExt, stream::FusedStream};
+
+    let (tx, rx) = oneshot::channel();
+
+    compio_runtime::spawn(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tx.send(addr).unwrap();
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+
+        // Send a ping and immediately drop the connection without waiting for
+        // a pong, so the peer's auto-pong flush can hit a closed socket.
+        ws.send(Message::Ping(vec![1, 2, 3].into())).await.unwrap();
+        drop(ws);
+    })
+    .detach();
+
+    let addr = rx.await.unwrap();
+    let tcp = TcpStream::connect(&addr).await.unwrap();
+    let (mut ws, _) = client_async(&format!("ws://{}", addr), tcp).await.unwrap();
+
+    assert!(!ws.is_terminated());
+
+    // Drain until termination; must terminate in bounded steps without looping
+    // forever on a stuck flush error.
+    let mut steps = 0;
+    while let Some(_item) = ws.next().await {
+        steps += 1;
+        assert!(steps <= 4, "stream did not terminate after peer drop");
+    }
+    assert!(ws.is_terminated());
+}
