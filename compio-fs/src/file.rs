@@ -7,8 +7,8 @@ use compio_driver::{
     BufferRef, ResultTakeBuffer, ToSharedFd, impl_raw_fd,
     op::{BufResultExt, CloseFile, ReadAt, ReadManagedAt, Sync, WriteAt},
 };
-use compio_io::{AsyncReadAt, AsyncReadManagedAt, AsyncWriteAt, util::Splittable};
-use compio_runtime::{Runtime, fd::AsyncFd};
+use compio_io::{AsyncReadAt, AsyncWriteAt, util::Splittable};
+use compio_runtime::{Runtime, fd::AsyncFd, io::AsyncReadManagedAt};
 #[cfg(all(unix, not(solarish)))]
 use {
     compio_buf::{IoVectoredBuf, IoVectoredBufMut},
@@ -280,9 +280,7 @@ impl AsyncReadAt for File {
 }
 
 impl AsyncReadManagedAt for File {
-    type Buffer = BufferRef;
-
-    async fn read_managed_at(&self, len: usize, pos: u64) -> io::Result<Option<Self::Buffer>> {
+    async fn read_managed_at(&self, len: usize, pos: u64) -> io::Result<Option<BufferRef>> {
         let fd = self.inner.to_shared_fd();
         let res = Runtime::with_current(|rt| {
             let buffer_pool = rt.buffer_pool()?;

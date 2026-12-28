@@ -69,10 +69,11 @@ tokio = ["dep:tokio"]
 # Instrumentation for `tokio-console`. See the `console` module.
 console = ["compio-executor/console"]
 
+allocator_api = ["compio-buf/allocator_api", "compio-io?/allocator_api"]
 current_thread_id = []
 sanitize = []
 read_buf = []
-nightly = ["current_thread_id", "read_buf", "sanitize"]
+nightly = ["allocator_api", "current_thread_id", "read_buf", "sanitize"]
 
 [[test]]
 name = "custom_loop"

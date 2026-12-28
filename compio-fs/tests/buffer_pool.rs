@@ -3,9 +3,11 @@ use std::io::Write;
 use compio_fs::File;
 #[cfg(unix)]
 use compio_fs::pipe;
-use compio_io::AsyncReadManagedAt;
 #[cfg(unix)]
-use compio_io::{AsyncReadManaged, AsyncReadMulti, AsyncWriteExt};
+use compio_io::AsyncWriteExt;
+use compio_runtime::io::AsyncReadManagedAt;
+#[cfg(unix)]
+use compio_runtime::io::{AsyncReadManaged, AsyncReadMulti};
 #[cfg(unix)]
 use futures_util::TryStreamExt;
 use tempfile::NamedTempFile;

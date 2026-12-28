@@ -1,6 +1,7 @@
 use compio_buf::BufResult;
-use compio_io::{AsyncReadExt, AsyncWriteZerocopy};
+use compio_io::AsyncReadExt;
 use compio_net::{TcpListener, TcpStream, UdpSocket};
+use compio_runtime::io::AsyncWriteZerocopy;
 
 #[compio_macros::test]
 async fn tcp_zerocopy() {

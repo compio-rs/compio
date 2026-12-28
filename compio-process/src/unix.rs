@@ -5,8 +5,8 @@ use compio_driver::{
     BufferRef, ResultTakeBuffer, ToSharedFd,
     op::{BufResultExt, Read, ReadManaged, Write},
 };
-use compio_io::{AsyncRead, AsyncReadManaged, AsyncWrite};
-use compio_runtime::{ResumeUnwind, Runtime, SpawnMeta};
+use compio_io::{AsyncRead, AsyncWrite};
+use compio_runtime::{ResumeUnwind, Runtime, SpawnMeta, io::AsyncReadManaged};
 
 use crate::{ChildStderr, ChildStdin, ChildStdout};
 
@@ -30,9 +30,7 @@ impl AsyncRead for ChildStdout {
 }
 
 impl AsyncReadManaged for ChildStdout {
-    type Buffer = BufferRef;
-
-    async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
+    async fn read_managed(&mut self, len: usize) -> io::Result<Option<BufferRef>> {
         let fd = self.to_shared_fd();
         let res = Runtime::with_current(|rt| {
             let buffer_pool = rt.buffer_pool()?;
@@ -54,9 +52,7 @@ impl AsyncRead for ChildStderr {
 }
 
 impl AsyncReadManaged for ChildStderr {
-    type Buffer = BufferRef;
-
-    async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
+    async fn read_managed(&mut self, len: usize) -> io::Result<Option<BufferRef>> {
         let fd = self.to_shared_fd();
         let res = Runtime::with_current(|rt| {
             let buffer_pool = rt.buffer_pool()?;

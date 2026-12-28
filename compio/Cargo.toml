@@ -208,7 +208,11 @@ console = [
 ]
 
 # Nightly features
-allocator_api = ["compio-buf/allocator_api", "compio-io?/allocator_api"]
+allocator_api = [
+    "compio-buf/allocator_api",
+    "compio-io?/allocator_api",
+    "compio-runtime?/allocator_api",
+]
 current_thread_id = ["compio-runtime?/current_thread_id"]
 linux_pidfd = ["compio-process?/linux_pidfd"]
 once_cell_try = [

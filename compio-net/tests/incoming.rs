@@ -1,9 +1,11 @@
 use std::time::Duration;
 
 use compio_buf::BufResult;
-use compio_io::{AsyncRead, AsyncReadExt, AsyncReadMulti as _, AsyncWrite, AsyncWriteExt};
+use compio_io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use compio_net::{TcpListener, TcpStream, UnixListener, UnixStream};
-use compio_runtime::{CancelToken, ResumeUnwind, StreamExt as _, time::timeout};
+use compio_runtime::{
+    CancelToken, ResumeUnwind, StreamExt as _, io::AsyncReadMulti as _, time::timeout,
+};
 use futures_util::StreamExt;
 
 #[compio_macros::test]

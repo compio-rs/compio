@@ -2,8 +2,11 @@ use std::io;
 
 use compio_buf::{BufResult, IoBuf, IoBufMut, IoVectoredBuf, IoVectoredBufMut};
 use compio_driver::{AsFd, AsRawFd, BorrowedFd, BufferRef, RawFd};
-use compio_io::{AsyncRead, AsyncReadManaged, AsyncReadMulti, AsyncWrite};
-use compio_runtime::fd::AsyncFd;
+use compio_io::{AsyncRead, AsyncWrite};
+use compio_runtime::{
+    fd::AsyncFd,
+    io::{AsyncReadManaged, AsyncReadMulti},
+};
 use futures_util::Stream;
 use rustix::stdio::{raw_stderr, raw_stdin, raw_stdout};
 
@@ -65,29 +68,25 @@ impl AsyncRead for &Stdin {
 }
 
 impl AsyncReadManaged for Stdin {
-    type Buffer = BufferRef;
-
-    async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
+    async fn read_managed(&mut self, len: usize) -> io::Result<Option<BufferRef>> {
         (&*self).read_managed(len).await
     }
 }
 
 impl AsyncReadManaged for &Stdin {
-    type Buffer = BufferRef;
-
-    async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
+    async fn read_managed(&mut self, len: usize) -> io::Result<Option<BufferRef>> {
         (&self.0).read_managed(len).await
     }
 }
 
 impl AsyncReadMulti for Stdin {
-    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<Self::Buffer>> {
+    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<BufferRef>> {
         self.0.read_multi(len)
     }
 }
 
 impl AsyncReadMulti for &Stdin {
-    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<Self::Buffer>> {
+    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<BufferRef>> {
         self.0.read_multi_shared(len)
     }
 }

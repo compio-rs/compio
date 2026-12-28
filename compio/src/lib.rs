@@ -74,9 +74,24 @@ pub use compio_dispatcher as dispatcher;
 #[cfg(feature = "fs")]
 #[doc(inline)]
 pub use compio_fs as fs;
+/// Traits and utilities for completion-based IO.
 #[cfg(feature = "io")]
-#[doc(inline)]
-pub use compio_io as io;
+pub mod io {
+    pub use compio_io::*;
+    #[cfg(feature = "runtime")]
+    pub use compio_runtime::io::{
+        AsyncReadFixed, AsyncReadFixedAt, AsyncReadManaged, AsyncReadManagedAt, AsyncReadMulti,
+        AsyncReadMultiAt, AsyncWriteFixed, AsyncWriteFixedAt, AsyncWriteZerocopy,
+    };
+
+    /// Ancillary data (control message) support for connected streams.
+    #[cfg(feature = "io-ancillary")]
+    pub mod ancillary {
+        pub use compio_io::ancillary::*;
+        #[cfg(feature = "runtime")]
+        pub use compio_runtime::io::ancillary::*;
+    }
+}
 #[cfg(feature = "macros")]
 pub use compio_macros::*;
 #[cfg(feature = "net")]

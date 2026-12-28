@@ -10,9 +10,8 @@ use compio_buf::{BufResult, IoBuf, IoBufMut};
 use compio_driver::{
     AsRawFd, BufferRef, RawFd, ToSharedFd, impl_raw_fd, op::ConnectNamedPipe, syscall,
 };
-use compio_io::{
-    AsyncRead, AsyncReadAt, AsyncReadManaged, AsyncReadMulti, AsyncWrite, util::Splittable,
-};
+use compio_io::{AsyncRead, AsyncReadAt, AsyncWrite, util::Splittable};
+use compio_runtime::io::{AsyncReadManaged, AsyncReadMulti};
 use futures_util::Stream;
 use widestring::U16CString;
 use windows_sys::Win32::{
@@ -206,30 +205,26 @@ impl AsyncRead for &NamedPipeServer {
 }
 
 impl AsyncReadManaged for NamedPipeServer {
-    type Buffer = BufferRef;
-
-    async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
+    async fn read_managed(&mut self, len: usize) -> io::Result<Option<BufferRef>> {
         (&*self).read_managed(len).await
     }
 }
 
 impl AsyncReadManaged for &NamedPipeServer {
-    type Buffer = BufferRef;
-
-    async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
+    async fn read_managed(&mut self, len: usize) -> io::Result<Option<BufferRef>> {
         // The position is ignored.
         (&self.handle.inner).read_managed(len).await
     }
 }
 
 impl AsyncReadMulti for NamedPipeServer {
-    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<Self::Buffer>> {
+    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<BufferRef>> {
         self.handle.inner.read_multi(len)
     }
 }
 
 impl AsyncReadMulti for &NamedPipeServer {
-    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<Self::Buffer>> {
+    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<BufferRef>> {
         self.handle.inner.read_multi_shared(len)
     }
 }
@@ -381,30 +376,26 @@ impl AsyncRead for &NamedPipeClient {
 }
 
 impl AsyncReadManaged for NamedPipeClient {
-    type Buffer = BufferRef;
-
-    async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
+    async fn read_managed(&mut self, len: usize) -> io::Result<Option<BufferRef>> {
         (&*self).read_managed(len).await
     }
 }
 
 impl AsyncReadManaged for &NamedPipeClient {
-    type Buffer = BufferRef;
-
-    async fn read_managed(&mut self, len: usize) -> io::Result<Option<Self::Buffer>> {
+    async fn read_managed(&mut self, len: usize) -> io::Result<Option<BufferRef>> {
         // The position is ignored.
         (&self.handle.inner).read_managed(len).await
     }
 }
 
 impl AsyncReadMulti for NamedPipeClient {
-    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<Self::Buffer>> {
+    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<BufferRef>> {
         self.handle.inner.read_multi(len)
     }
 }
 
 impl AsyncReadMulti for &NamedPipeClient {
-    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<Self::Buffer>> {
+    fn read_multi(&mut self, len: usize) -> impl Stream<Item = io::Result<BufferRef>> {
         self.handle.inner.read_multi_shared(len)
     }
 }

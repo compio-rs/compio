@@ -6,7 +6,7 @@ use compio_buf::{
 };
 use compio_io::{
     AsyncBufRead, AsyncRead, AsyncReadAt, AsyncReadAtExt, AsyncReadExt, AsyncWrite, AsyncWriteAt,
-    AsyncWriteAtExt, AsyncWriteExt, AsyncWriteZerocopy, BufReader, BufWriter, split,
+    AsyncWriteAtExt, AsyncWriteExt, BufReader, BufWriter, split,
 };
 use futures_executor::block_on;
 
@@ -174,22 +174,6 @@ fn writev() {
         assert_eq!(dst.len(), 106);
         assert_eq!(&dst[..100], [7; 100]);
         assert_eq!(&dst[100..], [1, 1, 4, 5, 1, 4]);
-    })
-}
-
-#[test]
-fn writev_zerocopy_vec() {
-    block_on(async {
-        let mut dst = vec![7u8; 100];
-        let BufResult(len, ready) = dst
-            .write_zerocopy_vectored([vec![1, 1, 4], vec![5, 1, 4]])
-            .await;
-
-        assert_eq!(len.unwrap(), 6);
-        assert_eq!(dst.len(), 106);
-        assert_eq!(&dst[..100], [7; 100]);
-        assert_eq!(&dst[100..], [1, 1, 4, 5, 1, 4]);
-        let _bufs = ready.await;
     })
 }
 
