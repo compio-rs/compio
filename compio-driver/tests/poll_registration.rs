@@ -11,7 +11,8 @@ use std::{
 
 use compio_buf::BufResult;
 use compio_driver::{
-    Decision, DriverType, Key, OpCode, OpType, PollOpCode, Proactor, PushEntry, WaitArg,
+    Decision, DriverType, Key, OpCode, OpType, PollOpCode, Proactor, PushEntry, SharedFd, WaitArg,
+    op::{Interest, PollOnce},
 };
 
 fn poll_driver() -> Proactor {
@@ -97,4 +98,65 @@ fn multi_fd_op_with_second_fd_ready_first() {
 
     a_peer.write_all(&[0]).unwrap();
     assert_eq!(wait(&mut driver, key).0.unwrap(), 2);
+}
+
+fn wait_readable(driver: &mut Proactor, fd: SharedFd<UnixStream>, mut peer: &UnixStream) {
+    let key = match driver.push(PollOnce::new(fd, Interest::Readable)) {
+        PushEntry::Pending(key) => key,
+        PushEntry::Ready(res) => panic!("PollOnce should wait: {:?}", res.0),
+    };
+    peer.write_all(&[0]).unwrap();
+    wait(driver, key).0.unwrap();
+}
+
+fn cancel_readable(driver: &mut Proactor, fd: SharedFd<UnixStream>) {
+    let key = match driver.push(PollOnce::new(fd, Interest::Readable)) {
+        PushEntry::Pending(key) => key,
+        PushEntry::Ready(res) => panic!("PollOnce should wait: {:?}", res.0),
+    };
+    let token = driver.register_cancel(&key);
+    assert!(driver.cancel_token(token));
+    let err = wait(driver, key).0.unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ECANCELED));
+}
+
+/// Puts the file of `src` behind the number of `dst`, as if `dst` was closed
+/// and its number reused.
+fn replace_fd(dst: &impl AsRawFd, src: &impl AsRawFd) {
+    // SAFETY: both fds are open.
+    assert_ne!(unsafe { libc::dup2(src.as_raw_fd(), dst.as_raw_fd()) }, -1);
+}
+
+#[test]
+fn reused_fd_number() {
+    let mut driver = poll_driver();
+
+    let (a, b) = nonblocking_pair();
+    let a = SharedFd::new(a);
+    wait_readable(&mut driver, a.clone(), &b);
+
+    let (c, d) = nonblocking_pair();
+    replace_fd(&a, &c);
+    wait_readable(&mut driver, a, &d);
+}
+
+/// epoll keeps a registration until every fd sharing its file description is
+/// closed.
+#[test]
+fn registration_outliving_its_fd() {
+    let mut driver = poll_driver();
+
+    let (a, b) = nonblocking_pair();
+    let dup = SharedFd::new(a.try_clone().unwrap());
+    wait_readable(&mut driver, dup.clone(), &b);
+
+    // Another file takes the number, leaving the registration of `a`'s file
+    // behind, and the new file's own registration is deleted on cancel.
+    let (c, _d) = nonblocking_pair();
+    replace_fd(&dup, &c);
+    cancel_readable(&mut driver, dup.clone());
+
+    // `a`'s file comes back under the number of the leftover registration.
+    replace_fd(&dup, &a);
+    wait_readable(&mut driver, dup, &b);
 }

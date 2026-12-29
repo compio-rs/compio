@@ -38,10 +38,19 @@ unsafe fn arm(poller: &Poller, fd: RawFd, queue: &FdQueue, registered: bool) -> 
     );
     let fd = unsafe { BorrowedFd::borrow_raw(fd) };
     if registered {
-        poller.modify(fd, event)
-    } else {
-        // SAFETY: the events are deleted correctly.
-        unsafe { poller.add(&fd, event) }
+        match poller.modify(fd, event) {
+            // The fd was closed and its number reused.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            res => return res,
+        }
+    }
+    // SAFETY: registrations are kept after their ops finish and may outlive the
+    // fd, against the contract of `Poller::add`. epoll, kqueue and event ports
+    // drop them with the file, and `add` and `modify` fall back to each other.
+    match unsafe { poller.add(&fd, event) } {
+        // epoll kept the registration of a closed duplicate of this file.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => poller.modify(fd, event),
+        res => res,
     }
 }
 
@@ -115,9 +124,11 @@ impl FdQueue {
         RemoveToken { idx: 0, is_read }
     }
 
-    pub fn remove(&mut self, key: &ErasedKey) {
+    pub fn remove(&mut self, key: &ErasedKey) -> bool {
+        let len = self.read_queue.len() + self.write_queue.len();
         self.read_queue.retain(|k| k != key);
         self.write_queue.retain(|k| k != key);
+        self.read_queue.len() + self.write_queue.len() != len
     }
 
     pub fn pop_interest(&mut self, event: &Event) -> Option<(ErasedKey, Interest)> {
@@ -212,7 +223,8 @@ impl PollState {
         if res.is_err() {
             // Rollback the push if submission failed.
             queue.remove_token(token);
-            if queue.is_empty() {
+            // An existing entry may still be registered with the poller.
+            if !registered {
                 registry.remove(&arg.fd);
             }
         }
@@ -236,20 +248,20 @@ impl PollState {
         let Some(queue) = self.registry.get_mut(&fd) else {
             return Ok(());
         };
-        queue.remove(key);
+        if !queue.remove(key) && queue.is_empty() {
+            return Ok(());
+        }
         if !queue.is_empty() {
             return unsafe { arm(&self.notify.poll, fd, queue, true) };
         }
-        self.poller()
-            .delete(unsafe { BorrowedFd::borrow_raw(fd) })?;
+        // Unlike after an event, the registration is still armed.
+        match self.poller().delete(unsafe { BorrowedFd::borrow_raw(fd) }) {
+            // The registration may already be gone.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            res => res?,
+        }
         self.registry.remove(&fd);
         Ok(())
-    }
-
-    /// Remove one interest from the queue, and emit a cancelled entry.
-    fn cancel_one(&mut self, key: ErasedKey, fd: RawFd) -> Option<Entry> {
-        self.remove_one(&key, fd)
-            .map_or(None, |_| Some(Entry::new_cancelled(key)))
     }
 }
 
@@ -263,14 +275,12 @@ impl Driver {
         match op_type {
             None => {}
             Some(OpType::Fd(fds)) => {
-                let mut pushed = false;
                 for fd in fds {
-                    let entry = self.state.cancel_one(key.clone(), fd);
-                    if !pushed && let Some(entry) = entry {
-                        self.cancelled.push(entry);
-                        pushed = true;
+                    if let Err(e) = self.state.remove_one(&key, fd) {
+                        warn!("failed to deregister fd {fd} of a cancelled op: {e}");
                     }
                 }
+                self.cancelled.push(Entry::new_cancelled(key));
             }
             #[cfg(aio)]
             Some(OpType::Aio(aiocbp)) => {
@@ -397,7 +407,6 @@ impl PollState {
                 Poll::Pending => {
                     let extra = op.extra_mut().as_poll_mut();
                     extra.reset();
-                    // `FdQueue` may have been removed, need to submit again
                     for t in extra.track.iter() {
                         let res = unsafe { self.submit_front(key.clone(), t.arg) };
                         if let Err(e) = res {
@@ -416,13 +425,12 @@ impl PollState {
             };
         }
 
+        // Keep the registration for the next wait.
         let Self {
             registry, notify, ..
         } = self;
         let queue = &registry[&fd];
         if queue.is_empty() {
-            notify.poll.delete(unsafe { BorrowedFd::borrow_raw(fd) })?;
-            registry.remove(&fd);
             return Ok(());
         }
         unsafe { arm(&notify.poll, fd, queue, true) }
@@ -516,11 +524,13 @@ impl AsRawFd for Driver {
 impl Drop for Driver {
     fn drop(&mut self) {
         let deadline = Instant::now() + self.drop_timeout;
-        for fd in self.state.registry.keys() {
-            unsafe {
-                let fd = BorrowedFd::borrow_raw(*fd);
-                self.state.poller().delete(fd).ok();
+        for (fd, queue) in &self.state.registry {
+            // Entries without ops may name closed fds.
+            if queue.is_empty() {
+                continue;
             }
+            let fd = unsafe { BorrowedFd::borrow_raw(*fd) };
+            self.state.poller().delete(fd).ok();
         }
         self.pool.drain_for_drop(deadline);
     }
