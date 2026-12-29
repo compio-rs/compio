@@ -328,3 +328,46 @@ fn managed_multi_and_ancillary_blanket_impls() {
         assert_eq!(ready.await, (vec![1, 2], vec![3]));
     });
 }
+
+/// Tasks waiting on `AsyncFd` reads are dropped with the runtime, so the reads
+/// must not keep the runtime alive.
+#[cfg(all(unix, feature = "async-fd"))]
+#[test]
+fn async_fd_reads_dropped_with_runtime() {
+    use std::{cell::Cell, os::unix::net::UnixStream};
+
+    use compio_runtime::fd::AsyncFd;
+
+    struct Sentinel(Rc<Cell<usize>>);
+
+    impl Drop for Sentinel {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    let dropped = Rc::new(Cell::new(0));
+    let (managed, _managed_peer) = UnixStream::pair().unwrap();
+    let (multi, _multi_peer) = UnixStream::pair().unwrap();
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        let sentinel = Sentinel(dropped.clone());
+        compio_runtime::spawn(async move {
+            let _sentinel = sentinel;
+            let mut fd = AsyncFd::new(managed).unwrap();
+            _ = fd.read_managed(0).await;
+        })
+        .detach();
+        let sentinel = Sentinel(dropped.clone());
+        compio_runtime::spawn(async move {
+            let _sentinel = sentinel;
+            let mut fd = AsyncFd::new(multi).unwrap();
+            _ = std::pin::pin!(fd.read_multi(0)).next().await;
+        })
+        .detach();
+        compio_runtime::yield_now().await;
+    });
+    assert_eq!(dropped.get(), 0);
+    drop(rt);
+    assert_eq!(dropped.get(), 2);
+}
