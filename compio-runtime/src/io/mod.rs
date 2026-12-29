@@ -18,6 +18,11 @@
 //! - [`AsyncReadFixedAt`] and [`AsyncWriteFixedAt`]: Positional I/O with a
 //!   caller-supplied [`FixedBuf`]
 //!
+//! Configure a pool with [`RuntimeBuilder::fixed_pool`](crate::RuntimeBuilder::fixed_pool)
+//! and check out a buffer with [`FixedRefExt::get`](crate::FixedRefExt::get).
+//! Submit the buffer or an owned view on the same runtime. The driver uses
+//! registered buffers on io_uring and ordinary I/O on other backends.
+//!
 //! ### Multishot reads
 //!
 //! - [`AsyncReadMulti`]: Async read returning a stream of managed [`BufferRef`]
