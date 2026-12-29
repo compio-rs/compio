@@ -1,19 +1,23 @@
 use std::{
     io::{self, IsTerminal, Read, Write},
     os::windows::io::{AsRawHandle, BorrowedHandle, RawHandle},
+    ptr::NonNull,
     sync::OnceLock,
     task::Poll,
 };
 
+#[cfg(not(feature = "read_buf"))]
+use compio_buf::IoBufMutExt;
 use compio_buf::{BufResult, IntoInner, IoBuf, IoBufMut};
 use compio_driver::{
-    AsFd, AsRawFd, BorrowedFd, BufferRef, OpCode, OpType, RawFd, ResultTakeBuffer, SharedFd,
-    op::{BufResultExt, Read as OpRead, ReadManaged, Write as OpWrite},
+    AsFd, AsRawFd, BorrowedFd, BufferRef, FixedBuf, FixedRef, OpCode, OpType, RawFd,
+    ResultTakeBuffer, SharedFd,
+    op::{BufResultExt, Read as OpRead, ReadFixed, ReadManaged, Write as OpWrite, WriteFixed},
 };
 use compio_io::{AsyncRead, AsyncWrite};
 use compio_runtime::{
     Runtime,
-    io::{AsyncReadManaged, AsyncReadMulti},
+    io::{AsyncReadFixed, AsyncReadManaged, AsyncReadMulti, AsyncWriteFixed},
 };
 use futures_util::{Stream, StreamExt};
 use windows_sys::Win32::System::IO::OVERLAPPED;
@@ -21,21 +25,69 @@ use windows_sys::Win32::System::IO::OVERLAPPED;
 #[cfg(doc)]
 use super::{stderr, stdin, stdout};
 
-struct StdRead<R: Read, B: IoBufMut> {
-    reader: R,
+// Console handles use blocking I/O. Report the lease to the driver just as
+// ReadFixed and WriteFixed do, before dispatching work to the blocking pool.
+struct StdIo<S, B> {
+    stream: S,
     buffer: B,
+    fixed: Option<fn(&B) -> &FixedRef>,
 }
 
-impl<R: Read, B: IoBufMut> StdRead<R, B> {
-    pub fn new(reader: R, buffer: B) -> Self {
-        Self { reader, buffer }
+impl<S, B> StdIo<S, B> {
+    fn new(stream: S, buffer: B) -> Self {
+        Self {
+            stream,
+            buffer,
+            fixed: None,
+        }
+    }
+
+    fn fixed(stream: S, buffer: B) -> Self
+    where
+        B: FixedBuf,
+    {
+        Self {
+            stream,
+            buffer,
+            fixed: Some(B::fixed_buffer),
+        }
     }
 }
 
-unsafe impl<R: Read, B: IoBufMut> OpCode for StdRead<R, B> {
-    type Control = ();
+impl<S, B> IntoInner for StdIo<S, B> {
+    type Inner = B;
 
-    unsafe fn init(&mut self, _: &mut Self::Control) {}
+    fn into_inner(self) -> B {
+        self.buffer
+    }
+}
+
+// Only sealed FixedBuf views have storage guaranteed to live outside the
+// operation. Reborrowing the operation in `operate` can invalidate pointers
+// into ordinary inline buffers, so borrow those only on the worker.
+//
+// SAFETY: The fixed slot stays exclusively leased until the read completes.
+// The worker accesses its bytes without touching the runtime-local pool.
+unsafe impl<B: IoBufMut> OpCode for StdIo<io::Stdin, B> {
+    #[cfg(feature = "read_buf")]
+    type Control = Option<NonNull<[std::mem::MaybeUninit<u8>]>>;
+    #[cfg(not(feature = "read_buf"))]
+    type Control = Option<NonNull<[u8]>>;
+
+    fn fixed_buffer(&self) -> Option<&FixedRef> {
+        self.fixed.map(|get| get(&self.buffer))
+    }
+
+    unsafe fn init(&mut self, ctrl: &mut Self::Control) {
+        if self.fixed.is_some() {
+            // SAFETY: `read_buf` only writes initialized bytes.
+            #[cfg(feature = "read_buf")]
+            let slice = unsafe { self.buffer.as_uninit() };
+            #[cfg(not(feature = "read_buf"))]
+            let slice = self.buffer.ensure_init();
+            *ctrl = Some(NonNull::from(slice));
+        }
+    }
 
     fn op_type(&self, _: &Self::Control) -> OpType {
         OpType::Blocking
@@ -43,51 +95,46 @@ unsafe impl<R: Read, B: IoBufMut> OpCode for StdRead<R, B> {
 
     unsafe fn operate(
         &mut self,
-        _: &mut Self::Control,
+        ctrl: &mut Self::Control,
         _optr: *mut OVERLAPPED,
     ) -> Poll<io::Result<usize>> {
+        let slice = match ctrl {
+            // SAFETY: The fixed lease owns this out-of-line range exclusively.
+            Some(ptr) => unsafe { ptr.as_mut() },
+            // SAFETY: `read_buf` only writes initialized bytes.
+            #[cfg(feature = "read_buf")]
+            None => unsafe { self.buffer.as_uninit() },
+            #[cfg(not(feature = "read_buf"))]
+            None => self.buffer.ensure_init(),
+        };
         #[cfg(feature = "read_buf")]
         {
-            // SAFETY: `read_buf` only writes initialized bytes.
-            let slice = unsafe { self.buffer.as_uninit() };
             let mut buf = io::BorrowedBuf::from(slice);
             let mut cursor = buf.unfilled();
-            self.reader.read_buf(cursor.reborrow())?;
+            self.stream.read_buf(cursor.reborrow())?;
             Poll::Ready(Ok(cursor.written()))
         }
         #[cfg(not(feature = "read_buf"))]
-        {
-            use compio_buf::IoBufMutExt;
+        self.stream.read(slice).into()
+    }
+}
 
-            let slice = self.buffer.ensure_init();
-            self.reader.read(slice).into()
+struct Output<W>(W);
+
+// SAFETY: The worker owns the writer and only reads initialized bytes.
+// Fixed writes retain the lease without accessing the pool on the worker.
+unsafe impl<W: Write + Send, B: IoBuf> OpCode for StdIo<Output<W>, B> {
+    type Control = Option<NonNull<[u8]>>;
+
+    fn fixed_buffer(&self) -> Option<&FixedRef> {
+        self.fixed.map(|get| get(&self.buffer))
+    }
+
+    unsafe fn init(&mut self, ctrl: &mut Self::Control) {
+        if self.fixed.is_some() {
+            *ctrl = Some(NonNull::from(self.buffer.as_init()));
         }
     }
-}
-
-impl<R: Read, B: IoBufMut> IntoInner for StdRead<R, B> {
-    type Inner = B;
-
-    fn into_inner(self) -> Self::Inner {
-        self.buffer
-    }
-}
-
-struct StdWrite<W: Write, B: IoBuf> {
-    writer: W,
-    buffer: B,
-}
-
-impl<W: Write, B: IoBuf> StdWrite<W, B> {
-    pub fn new(writer: W, buffer: B) -> Self {
-        Self { writer, buffer }
-    }
-}
-
-unsafe impl<W: Write, B: IoBuf> OpCode for StdWrite<W, B> {
-    type Control = ();
-
-    unsafe fn init(&mut self, _: &mut Self::Control) {}
 
     fn op_type(&self, _: &Self::Control) -> OpType {
         OpType::Blocking
@@ -95,19 +142,15 @@ unsafe impl<W: Write, B: IoBuf> OpCode for StdWrite<W, B> {
 
     unsafe fn operate(
         &mut self,
-        _: &mut Self::Control,
+        ctrl: &mut Self::Control,
         _optr: *mut OVERLAPPED,
     ) -> Poll<io::Result<usize>> {
-        let slice = self.buffer.as_init();
-        self.writer.write(slice).into()
-    }
-}
-
-impl<W: Write, B: IoBuf> IntoInner for StdWrite<W, B> {
-    type Inner = B;
-
-    fn into_inner(self) -> Self::Inner {
-        self.buffer
+        let slice = match ctrl {
+            // SAFETY: The fixed lease keeps this out-of-line range alive.
+            Some(ptr) => unsafe { ptr.as_ref() },
+            None => self.buffer.as_init(),
+        };
+        self.stream.0.write(slice).into()
     }
 }
 
@@ -155,12 +198,26 @@ impl Stdin {
 impl AsyncRead for Stdin {
     async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
         let res = if self.isatty {
-            let op = StdRead::new(io::stdin(), buf);
+            let op = StdIo::new(io::stdin(), buf);
             compio_runtime::submit(op).await.into_inner()
         } else {
             let op = OpRead::new(self.fd.clone(), buf);
             compio_runtime::submit(op).await.into_inner()
         };
+        unsafe { res.map_advanced() }
+    }
+}
+
+impl AsyncReadFixed for &Stdin {
+    async fn read_fixed<B: FixedBuf + IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+        let res = if self.isatty {
+            let op = StdIo::fixed(io::stdin(), buf);
+            compio_runtime::submit(op).await.into_inner()
+        } else {
+            let op = ReadFixed::new(self.fd.clone(), buf);
+            compio_runtime::submit(op).await.into_inner()
+        };
+        // SAFETY: Both reads initialized the reported prefix of the view.
         unsafe { res.map_advanced() }
     }
 }
@@ -177,7 +234,7 @@ impl AsyncReadManaged for &Stdin {
         let buffer_pool = runtime.buffer_pool()?;
         if self.isatty {
             let buf = buffer_pool.pop()?;
-            let op = StdRead::new(io::stdin(), buf);
+            let op = StdIo::new(io::stdin(), buf);
             unsafe { compio_runtime::submit(op).await.take_buffer() }
         } else {
             let op = ReadManaged::new(self.fd.clone(), &buffer_pool, len)?;
@@ -231,26 +288,6 @@ impl Stdout {
     }
 }
 
-impl AsyncWrite for Stdout {
-    async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
-        if self.isatty {
-            let op = StdWrite::new(io::stdout(), buf);
-            compio_runtime::submit(op).await.into_inner()
-        } else {
-            let op = OpWrite::new(self.fd.clone(), buf);
-            compio_runtime::submit(op).await.into_inner()
-        }
-    }
-
-    async fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-
-    async fn shutdown(&mut self) -> io::Result<()> {
-        self.flush().await
-    }
-}
-
 impl AsRawFd for Stdout {
     fn as_raw_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
@@ -282,28 +319,47 @@ impl Stderr {
     }
 }
 
-impl AsyncWrite for Stderr {
-    async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
-        if self.isatty {
-            let op = StdWrite::new(io::stderr(), buf);
-            compio_runtime::submit(op).await.into_inner()
-        } else {
-            let op = OpWrite::new(self.fd.clone(), buf);
-            compio_runtime::submit(op).await.into_inner()
-        }
-    }
-
-    async fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-
-    async fn shutdown(&mut self) -> io::Result<()> {
-        self.flush().await
-    }
-}
-
 impl AsRawFd for Stderr {
     fn as_raw_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
     }
 }
+
+macro_rules! impl_output {
+    ($ty:ty, $stream:ident) => {
+        impl AsyncWrite for $ty {
+            async fn write<B: IoBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+                if self.isatty {
+                    let op = StdIo::new(Output(io::$stream()), buf);
+                    compio_runtime::submit(op).await.into_inner()
+                } else {
+                    let op = OpWrite::new(self.fd.clone(), buf);
+                    compio_runtime::submit(op).await.into_inner()
+                }
+            }
+
+            async fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+
+            async fn shutdown(&mut self) -> io::Result<()> {
+                self.flush().await
+            }
+        }
+
+        impl AsyncWriteFixed for &$ty {
+            async fn write_fixed<B: FixedBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+                if self.isatty {
+                    let op = StdIo::fixed(Output(io::$stream()), buf);
+                    compio_runtime::submit(op).await.into_inner()
+                } else {
+                    let op = WriteFixed::new(self.fd.clone(), buf);
+                    compio_runtime::submit(op).await.into_inner()
+                }
+            }
+        }
+    };
+}
+
+impl_output!(Stdout, stdout);
+impl_output!(Stderr, stderr);

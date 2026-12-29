@@ -1,11 +1,11 @@
 use std::io;
 
 use compio_buf::{BufResult, IoBuf, IoBufMut, IoVectoredBuf, IoVectoredBufMut};
-use compio_driver::{AsFd, AsRawFd, BorrowedFd, BufferRef, RawFd};
+use compio_driver::{AsFd, AsRawFd, BorrowedFd, BufferRef, FixedBuf, RawFd};
 use compio_io::{AsyncRead, AsyncWrite};
 use compio_runtime::{
     fd::AsyncFd,
-    io::{AsyncReadManaged, AsyncReadMulti},
+    io::{AsyncReadFixed, AsyncReadManaged, AsyncReadMulti, AsyncWriteFixed},
 };
 use futures_util::Stream;
 use rustix::stdio::{raw_stderr, raw_stdin, raw_stdout};
@@ -64,6 +64,13 @@ impl AsyncRead for &Stdin {
 
     async fn read_vectored<V: IoVectoredBufMut>(&mut self, buf: V) -> BufResult<usize, V> {
         (&self.0).read_vectored(buf).await
+    }
+}
+
+impl AsyncReadFixed for &Stdin {
+    #[inline]
+    async fn read_fixed<B: FixedBuf + IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+        (&self.0).read_fixed(buf).await
     }
 }
 
@@ -128,6 +135,13 @@ impl AsyncWrite for Stdout {
     }
 }
 
+impl AsyncWriteFixed for &Stdout {
+    #[inline]
+    async fn write_fixed<B: FixedBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+        (&self.0).write_fixed(buf).await
+    }
+}
+
 impl AsRawFd for Stdout {
     fn as_raw_fd(&self) -> RawFd {
         self.0.as_raw_fd()
@@ -162,6 +176,13 @@ impl AsyncWrite for Stderr {
 
     async fn shutdown(&mut self) -> io::Result<()> {
         self.0.shutdown().await
+    }
+}
+
+impl AsyncWriteFixed for &Stderr {
+    #[inline]
+    async fn write_fixed<B: FixedBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+        (&self.0).write_fixed(buf).await
     }
 }
 

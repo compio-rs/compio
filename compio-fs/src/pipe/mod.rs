@@ -4,11 +4,11 @@ use std::{future::Future, io, os::fd::AsFd, path::Path};
 
 use compio_buf::{BufResult, IntoInner, IoBuf, IoBufMut, IoVectoredBuf, IoVectoredBufMut};
 use compio_driver::{
-    BufferRef, impl_raw_fd,
+    BufferRef, FixedBuf, impl_raw_fd,
     op::{OFlags, Pipe},
 };
 use compio_io::{AsyncRead, AsyncWrite};
-use compio_runtime::io::{AsyncReadManaged, AsyncReadMulti};
+use compio_runtime::io::{AsyncReadFixed, AsyncReadManaged, AsyncReadMulti, AsyncWriteFixed};
 use futures_util::Stream;
 use rustix::fs::{fcntl_getfl, fcntl_setfl};
 
@@ -393,6 +393,20 @@ impl AsyncWrite for &Sender {
     }
 }
 
+impl AsyncWriteFixed for Sender {
+    #[inline]
+    async fn write_fixed<B: FixedBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+        self.file.inner.write_fixed(buf).await
+    }
+}
+
+impl AsyncWriteFixed for &Sender {
+    #[inline]
+    async fn write_fixed<B: FixedBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+        (&self.file.inner).write_fixed(buf).await
+    }
+}
+
 impl_raw_fd!(Sender, std::fs::File, file, file);
 
 /// Reading end of a Unix pipe.
@@ -501,6 +515,20 @@ impl AsyncRead for &Receiver {
 
     async fn read_vectored<V: IoVectoredBufMut>(&mut self, buffer: V) -> BufResult<usize, V> {
         (&self.file.inner).read_vectored(buffer).await
+    }
+}
+
+impl AsyncReadFixed for Receiver {
+    #[inline]
+    async fn read_fixed<B: FixedBuf + IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+        self.file.inner.read_fixed(buf).await
+    }
+}
+
+impl AsyncReadFixed for &Receiver {
+    #[inline]
+    async fn read_fixed<B: FixedBuf + IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+        (&self.file.inner).read_fixed(buf).await
     }
 }
 

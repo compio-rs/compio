@@ -36,10 +36,16 @@ use std::os::unix::process::CommandExt;
 use std::os::windows::process::CommandExt;
 use std::{ffi::OsStr, io, path::Path, process};
 
-use compio_buf::{BufResult, IntoInner};
-use compio_driver::{AsFd, AsRawFd, BorrowedFd, RawFd, SharedFd, ToSharedFd};
+use compio_buf::{BufResult, IntoInner, IoBufMut};
+use compio_driver::{
+    AsFd, AsRawFd, BorrowedFd, FixedBuf, RawFd, SharedFd, ToSharedFd,
+    op::{BufResultExt, ReadFixed, WriteFixed},
+};
 use compio_io::AsyncReadExt;
-use compio_runtime::Attacher;
+use compio_runtime::{
+    Attacher,
+    io::{AsyncReadFixed, AsyncWriteFixed},
+};
 use futures_util::future::Either;
 
 /// A process builder, providing fine-grained control
@@ -440,6 +446,8 @@ impl Child {
 
 /// A handle to a child process's standard output (stdout). See
 /// [`std::process::ChildStdout`].
+///
+/// Use [`AsyncReadFixed`] to read into a buffer from the runtime's fixed pool.
 pub struct ChildStdout(Attacher<process::ChildStdout>);
 
 impl ChildStdout {
@@ -480,6 +488,8 @@ impl ToSharedFd<process::ChildStdout> for ChildStdout {
 }
 
 /// A handle to a child process's stderr. See [`std::process::ChildStderr`].
+///
+/// Use [`AsyncReadFixed`] to read into a buffer from the runtime's fixed pool.
 pub struct ChildStderr(Attacher<process::ChildStderr>);
 
 impl ChildStderr {
@@ -519,8 +529,30 @@ impl ToSharedFd<process::ChildStderr> for ChildStderr {
     }
 }
 
+macro_rules! impl_read_fixed {
+    ($($ty:ty),*) => {
+        $(
+            impl AsyncReadFixed for $ty {
+                async fn read_fixed<B: FixedBuf + IoBufMut>(
+                    &mut self,
+                    buf: B,
+                ) -> BufResult<usize, B> {
+                    let op = ReadFixed::new(self.to_shared_fd(), buf);
+                    let res = compio_runtime::submit(op).await.into_inner();
+                    // SAFETY: A successful read initialized the reported prefix of the view.
+                    unsafe { res.map_advanced() }
+                }
+            }
+        )*
+    };
+}
+
+impl_read_fixed!(ChildStdout, &ChildStdout, ChildStderr, &ChildStderr);
+
 /// A handle to a child process's standard input (stdin). See
 /// [`std::process::ChildStdin`].
+///
+/// Use [`AsyncWriteFixed`] to write a buffer from the runtime's fixed pool.
 pub struct ChildStdin(Attacher<process::ChildStdin>);
 
 impl ChildStdin {
@@ -557,5 +589,19 @@ impl AsRawFd for ChildStdin {
 impl ToSharedFd<process::ChildStdin> for ChildStdin {
     fn to_shared_fd(&self) -> SharedFd<process::ChildStdin> {
         self.0.to_shared_fd()
+    }
+}
+
+impl AsyncWriteFixed for ChildStdin {
+    #[inline]
+    async fn write_fixed<B: FixedBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+        (&*self).write_fixed(buf).await
+    }
+}
+
+impl AsyncWriteFixed for &ChildStdin {
+    async fn write_fixed<B: FixedBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+        let op = WriteFixed::new(self.to_shared_fd(), buf);
+        compio_runtime::submit(op).await.into_inner()
     }
 }

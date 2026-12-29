@@ -1,3 +1,7 @@
+use compio_buf::{BufResult, IoBufMut};
+use compio_driver::FixedBuf;
+use compio_runtime::io::{AsyncReadFixed, AsyncWriteFixed};
+
 cfg_select! {
     windows => {
         mod windows;
@@ -12,6 +16,8 @@ cfg_select! {
 
 /// Constructs a handle to the standard input of the current process.
 ///
+/// Use [`AsyncReadFixed`] to read into a buffer from the runtime's fixed pool.
+///
 /// ## Platform specific
 /// * Windows: This handle is best used for non-interactive uses, such as when a
 ///   file is piped into the application. For technical reasons, if `stdin` is a
@@ -25,7 +31,16 @@ pub fn stdin() -> Stdin {
     Stdin::new()
 }
 
+impl AsyncReadFixed for Stdin {
+    #[inline]
+    async fn read_fixed<B: FixedBuf + IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+        (&*self).read_fixed(buf).await
+    }
+}
+
 /// Constructs a handle to the standard output of the current process.
+///
+/// Use [`AsyncWriteFixed`] to write a buffer from the runtime's fixed pool.
 ///
 /// Concurrent writes to stdout must be executed with care: Only individual
 /// writes to this [`AsyncWrite`] are guaranteed to be intact. In particular
@@ -39,7 +54,16 @@ pub fn stdout() -> Stdout {
     Stdout::new()
 }
 
+impl AsyncWriteFixed for Stdout {
+    #[inline]
+    async fn write_fixed<B: FixedBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+        (&*self).write_fixed(buf).await
+    }
+}
+
 /// Constructs a handle to the standard error of the current process.
+///
+/// Use [`AsyncWriteFixed`] to write a buffer from the runtime's fixed pool.
 ///
 /// Concurrent writes to stderr must be executed with care: Only individual
 /// writes to this [`AsyncWrite`] are guaranteed to be intact. In particular
@@ -51,4 +75,11 @@ pub fn stdout() -> Stdout {
 /// [`write_all`]: compio_io::AsyncWriteExt::write_all
 pub fn stderr() -> Stderr {
     Stderr::new()
+}
+
+impl AsyncWriteFixed for Stderr {
+    #[inline]
+    async fn write_fixed<B: FixedBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+        (&*self).write_fixed(buf).await
+    }
 }

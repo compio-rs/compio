@@ -180,6 +180,51 @@ fn fixed_traits_accept_any_fixed_buf_and_cursor() {
     });
 }
 
+#[cfg(all(unix, feature = "async-fd"))]
+#[test]
+fn fixed_fd_rejects_foreign_views_before_io() {
+    use std::{io::Write, os::unix::net::UnixStream};
+
+    use compio_runtime::fd::AsyncFd;
+
+    let mut builder = Runtime::builder();
+    builder.fixed_pool(FixedPool::builder().count(1).buffer_len(16));
+    let owner = builder.build().unwrap();
+    let mut buf = owner.try_fixed_buf().unwrap().unwrap();
+    buf.extend_from_slice(b"abc").unwrap();
+
+    let (mut left, right) = UnixStream::pair().unwrap();
+    left.set_nonblocking(true).unwrap();
+    right.set_nonblocking(true).unwrap();
+    left.write_all(b"123").unwrap();
+
+    let other = builder.build().unwrap();
+    let view = other.block_on(async {
+        let local = other.fixed_buf().await.unwrap();
+        assert_eq!(local.index(), buf.index());
+        let mut fd = AsyncFd::new(right).unwrap();
+        let BufResult(err, view) = fd.read_fixed(buf.uninit()).await;
+        assert_eq!(err.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        let BufResult(err, view) = (&fd).write_fixed(view.into_inner().slice(1..3)).await;
+        assert_eq!(err.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(&*view, b"bc");
+
+        let (n, local) = (&fd).read_fixed(local).await.unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(&*local, b"123");
+        let (n, _) = fd.write_fixed(local).await.unwrap();
+        assert_eq!(n, 3);
+        view
+    });
+
+    owner.block_on(async {
+        let mut fd = AsyncFd::new(left).unwrap();
+        let (n, view) = fd.read_fixed(view).await.unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(&*view.into_inner(), b"a12");
+    });
+}
+
 struct DummyManaged;
 
 impl AsyncReadManagedAt for DummyManaged {
