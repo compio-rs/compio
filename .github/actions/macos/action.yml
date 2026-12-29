@@ -20,6 +20,9 @@ runs:
         command: |
           set -e
           export PATH="$HOME/.cargo/bin:$PATH"
+          # iDroid puts Xcode's Clang ahead of the system wrappers that select the SDK.
+          SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+          export SDKROOT
           export CARGO_TERM_COLOR=always RUST_BACKTRACE=1
           if [ -n "${SSL_CERT_FILE:-}" ]; then
             export CARGO_HTTP_SSL_CAINFO="$SSL_CERT_FILE"
