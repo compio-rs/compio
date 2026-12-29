@@ -144,16 +144,14 @@ where
 {
     let start = StartedHandshakeFuture(Some(StartedHandshakeFutureInner { f, stream }));
 
-    match start.await {
-        Err(e) => Err(e),
-        Ok(StartedHandshake::Done(s)) => Ok(s),
-        Ok(StartedHandshake::Mid(s)) => {
-            let mut stream = MidHandshake(Some(s)).await?;
-            stream.get_mut().get_mut().finish_handshake();
-            stream.flush().await?;
-            Ok(stream)
-        }
-    }
+    let mut stream = match start.await {
+        Err(e) => return Err(e),
+        Ok(StartedHandshake::Done(s)) => s,
+        Ok(StartedHandshake::Mid(s)) => MidHandshake(Some(s)).await?,
+    };
+    stream.get_mut().get_mut().finish_handshake();
+    stream.flush().await?;
+    Ok(stream)
 }
 
 impl<F, S> Future for StartedHandshakeFuture<F, S>

@@ -170,3 +170,57 @@ where
         self.with_context(|ctx, stream| stream.poll_flush(ctx))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::task::Waker;
+
+    use super::*;
+
+    struct FlushCounter {
+        flushes: usize,
+    }
+
+    impl AsyncRead for FlushCounter {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut [u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(0))
+        }
+    }
+
+    impl AsyncWrite for FlushCounter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn allow_std_forwards_flush_only_after_finish_handshake() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut stream = AllowStd::new(FlushCounter { flushes: 0 }, &mut cx);
+
+        stream.flush().unwrap();
+        assert_eq!(stream.get_ref().flushes, 0);
+
+        stream.finish_handshake();
+        stream.flush().unwrap();
+        assert_eq!(stream.get_ref().flushes, 1);
+    }
+}
