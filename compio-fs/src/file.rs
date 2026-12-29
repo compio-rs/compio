@@ -4,11 +4,15 @@ use compio_buf::{BufResult, IntoInner, IoBuf, IoBufMut};
 #[cfg(unix)]
 use compio_driver::op::FileStat;
 use compio_driver::{
-    BufferRef, ResultTakeBuffer, ToSharedFd, impl_raw_fd,
+    BufferRef, FixedBuf, ResultTakeBuffer, ToSharedFd, impl_raw_fd,
     op::{BufResultExt, CloseFile, ReadAt, ReadManagedAt, Sync, WriteAt},
 };
 use compio_io::{AsyncReadAt, AsyncWriteAt, util::Splittable};
-use compio_runtime::{Runtime, fd::AsyncFd, io::AsyncReadManagedAt};
+use compio_runtime::{
+    Runtime,
+    fd::AsyncFd,
+    io::{AsyncReadFixedAt, AsyncReadManagedAt, AsyncWriteFixedAt},
+};
 #[cfg(all(unix, not(solarish)))]
 use {
     compio_buf::{IoVectoredBuf, IoVectoredBufMut},
@@ -24,10 +28,12 @@ use crate::{Metadata, OpenOptions, Permissions};
 /// operations. The file does not maintain an internal cursor. The caller is
 /// required to specify an offset when issuing an operation.
 ///
+/// For buffers from the runtime's fixed pool, use [`AsyncReadFixedAt`] and
+/// [`AsyncWriteFixedAt`].
 ///
-/// If you'd like to use methods from [`AsyncRead`](`compio_io::AsyncRead`) or
-/// [`AsyncWrite`](`compio_io::AsyncWrite`) traits, you can wrap `File` with
-/// [`std::io::Cursor`].
+/// Wrap `File` in [`std::io::Cursor`] for sequential I/O with
+/// [`AsyncRead`](compio_io::AsyncRead), [`AsyncWrite`](compio_io::AsyncWrite)
+/// or their fixed-buffer counterparts.
 ///
 /// # Examples
 /// ```no_run
@@ -279,6 +285,13 @@ impl AsyncReadAt for File {
     }
 }
 
+impl AsyncReadFixedAt for File {
+    #[inline]
+    async fn read_fixed_at<B: FixedBuf + IoBufMut>(&self, buf: B, pos: u64) -> BufResult<usize, B> {
+        self.inner.read_fixed_at(buf, pos).await
+    }
+}
+
 impl AsyncReadManagedAt for File {
     async fn read_managed_at(&self, len: usize, pos: u64) -> io::Result<Option<BufferRef>> {
         let fd = self.inner.to_shared_fd();
@@ -325,6 +338,20 @@ impl AsyncWriteAt for &File {
         let fd = self.inner.to_shared_fd();
         let op = WriteVectoredAt::new(fd, pos, buffer);
         compio_runtime::submit(op).await.into_inner()
+    }
+}
+
+impl AsyncWriteFixedAt for File {
+    #[inline]
+    async fn write_fixed_at<B: FixedBuf>(&mut self, buf: B, pos: u64) -> BufResult<usize, B> {
+        self.inner.write_fixed_at(buf, pos).await
+    }
+}
+
+impl AsyncWriteFixedAt for &File {
+    #[inline]
+    async fn write_fixed_at<B: FixedBuf>(&mut self, buf: B, pos: u64) -> BufResult<usize, B> {
+        (&self.inner).write_fixed_at(buf, pos).await
     }
 }
 

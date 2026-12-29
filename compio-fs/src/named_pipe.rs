@@ -8,10 +8,10 @@ use std::{ffi::OsStr, io, os::windows::io::FromRawHandle, ptr::null};
 
 use compio_buf::{BufResult, IoBuf, IoBufMut};
 use compio_driver::{
-    AsRawFd, BufferRef, RawFd, ToSharedFd, impl_raw_fd, op::ConnectNamedPipe, syscall,
+    AsRawFd, BufferRef, FixedBuf, RawFd, ToSharedFd, impl_raw_fd, op::ConnectNamedPipe, syscall,
 };
 use compio_io::{AsyncRead, AsyncReadAt, AsyncWrite, util::Splittable};
-use compio_runtime::io::{AsyncReadManaged, AsyncReadMulti};
+use compio_runtime::io::{AsyncReadFixed, AsyncReadManaged, AsyncReadMulti, AsyncWriteFixed};
 use futures_util::Stream;
 use widestring::U16CString;
 use windows_sys::Win32::{
@@ -454,6 +454,36 @@ impl Splittable for &NamedPipeClient {
 }
 
 impl_raw_fd!(NamedPipeClient, std::fs::File, handle, file);
+
+macro_rules! impl_fixed_io {
+    ($($pipe:ty),*) => {
+        $(
+            impl AsyncReadFixed for $pipe {
+                #[inline]
+                async fn read_fixed<B: FixedBuf + IoBufMut>(
+                    &mut self,
+                    buf: B,
+                ) -> BufResult<usize, B> {
+                    (&self.handle.inner).read_fixed(buf).await
+                }
+            }
+
+            impl AsyncWriteFixed for $pipe {
+                #[inline]
+                async fn write_fixed<B: FixedBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+                    (&self.handle.inner).write_fixed(buf).await
+                }
+            }
+        )*
+    };
+}
+
+impl_fixed_io!(
+    NamedPipeServer,
+    &NamedPipeServer,
+    NamedPipeClient,
+    &NamedPipeClient
+);
 
 /// A builder structure for construct a named pipe with named pipe-specific
 /// options. This is required to use for named pipe servers who wants to modify
