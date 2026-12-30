@@ -12,9 +12,47 @@ pub use op::*;
 
 use crate::{
     AsyncifyPool, CompletionQueue, Entry,
-    key::BorrowedKey,
     sys::{driver::AwakeFlag, extra::PollExtra, prelude::*},
 };
+
+/// Event key of an fd. AIO events carry the op pointer instead, whose low bit
+/// is always clear.
+fn fd_key(fd: RawFd) -> usize {
+    ((fd as usize) << 1) | 1
+}
+
+fn key_fd(key: usize) -> Option<RawFd> {
+    (key & 1 == 1).then_some((key >> 1) as RawFd)
+}
+
+/// Arms `fd` for the interests in `queue`, adding it to the poller unless it is
+/// `registered` already.
+///
+/// # Safety
+/// The input fd should be valid.
+unsafe fn arm(poller: &Poller, fd: RawFd, queue: &FdQueue, registered: bool) -> io::Result<()> {
+    let event = Event::new(
+        fd_key(fd),
+        !queue.read_queue.is_empty(),
+        !queue.write_queue.is_empty(),
+    );
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+    if registered {
+        match poller.modify(fd, event) {
+            // The fd was closed and its number reused.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            res => return res,
+        }
+    }
+    // SAFETY: registrations are kept after their ops finish and may outlive the
+    // fd, against the contract of `Poller::add`. epoll, kqueue and event ports
+    // drop them with the file, and `add` and `modify` fall back to each other.
+    match unsafe { poller.add(&fd, event) } {
+        // epoll kept the registration of a closed duplicate of this file.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => poller.modify(fd, event),
+        res => res,
+    }
+}
 
 #[derive(Debug, Default)]
 struct FdQueue {
@@ -86,22 +124,11 @@ impl FdQueue {
         RemoveToken { idx: 0, is_read }
     }
 
-    pub fn remove(&mut self, key: &ErasedKey) {
+    pub fn remove(&mut self, key: &ErasedKey) -> bool {
+        let len = self.read_queue.len() + self.write_queue.len();
         self.read_queue.retain(|k| k != key);
         self.write_queue.retain(|k| k != key);
-    }
-
-    pub fn event(&self) -> Event {
-        let mut event = Event::none(0);
-        if let Some(key) = self.read_queue.front() {
-            event.readable = true;
-            event.key = key.as_raw();
-        }
-        if let Some(key) = self.write_queue.front() {
-            event.writable = true;
-            event.key = key.as_raw();
-        }
-        event
+        self.read_queue.len() + self.write_queue.len() != len
     }
 
     pub fn pop_interest(&mut self, event: &Event) -> Option<(ErasedKey, Interest)> {
@@ -181,10 +208,6 @@ impl PollState {
         self.registry.get_mut(&fd)
     }
 
-    fn get_queue(&mut self, fd: RawFd) -> &mut FdQueue {
-        self.try_get_queue(fd).expect("the fd should be submitted")
-    }
-
     /// Submit a new operation to the end of the queue.
     ///
     ///  # Safety
@@ -193,21 +216,15 @@ impl PollState {
         let Self {
             registry, notify, ..
         } = self;
-        let need_add = !registry.contains_key(&arg.fd);
+        let registered = registry.contains_key(&arg.fd);
         let queue = registry.entry(arg.fd).or_default();
         let token = queue.push_back_interest(key, arg.interest);
-        let event = queue.event();
-        let res = if need_add {
-            // SAFETY: the events are deleted correctly.
-            unsafe { notify.poll.add(arg.fd, event) }
-        } else {
-            let fd = unsafe { BorrowedFd::borrow_raw(arg.fd) };
-            notify.poll.modify(fd, event)
-        };
+        let res = unsafe { arm(&notify.poll, arg.fd, queue, registered) };
         if res.is_err() {
             // Rollback the push if submission failed.
             queue.remove_token(token);
-            if queue.is_empty() {
+            // An existing entry may still be registered with the poller.
+            if !registered {
                 registry.remove(&arg.fd);
             }
         }
@@ -220,47 +237,31 @@ impl PollState {
     /// # Safety
     /// The input fd should be valid.
     unsafe fn submit_front(&mut self, key: ErasedKey, arg: WaitArg) -> io::Result<()> {
-        let need_add = !self.registry.contains_key(&arg.fd);
+        let registered = self.registry.contains_key(&arg.fd);
         let queue = self.registry.entry(arg.fd).or_default();
         queue.push_front_interest(key, arg.interest);
-        let event = queue.event();
-        if need_add {
-            // SAFETY: the events are deleted correctly.
-            unsafe { self.poller().add(arg.fd, event)? }
-        } else {
-            let fd = unsafe { BorrowedFd::borrow_raw(arg.fd) };
-            self.poller().modify(fd, event)?;
-        }
-        Ok(())
-    }
-
-    fn renew(&mut self, fd: BorrowedFd, renew_event: Event) -> io::Result<()> {
-        if !renew_event.readable && !renew_event.writable {
-            self.poller().delete(fd)?;
-            self.registry.remove(&fd.as_raw_fd());
-        } else {
-            self.poller().modify(fd, renew_event)?;
-        }
-        Ok(())
+        unsafe { arm(&self.notify.poll, arg.fd, queue, registered) }
     }
 
     /// Remove one interest from the queue.
     fn remove_one(&mut self, key: &ErasedKey, fd: RawFd) -> io::Result<()> {
-        let Some(queue) = self.try_get_queue(fd) else {
+        let Some(queue) = self.registry.get_mut(&fd) else {
             return Ok(());
         };
-        queue.remove(key);
-        let renew_event = queue.event();
-        if queue.is_empty() {
-            self.registry.remove(&fd);
+        if !queue.remove(key) && queue.is_empty() {
+            return Ok(());
         }
-        self.renew(unsafe { BorrowedFd::borrow_raw(fd) }, renew_event)
-    }
-
-    /// Remove one interest from the queue, and emit a cancelled entry.
-    fn cancel_one(&mut self, key: ErasedKey, fd: RawFd) -> Option<Entry> {
-        self.remove_one(&key, fd)
-            .map_or(None, |_| Some(Entry::new_cancelled(key)))
+        if !queue.is_empty() {
+            return unsafe { arm(&self.notify.poll, fd, queue, true) };
+        }
+        // Unlike after an event, the registration is still armed.
+        match self.poller().delete(unsafe { BorrowedFd::borrow_raw(fd) }) {
+            // The registration may already be gone.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            res => res?,
+        }
+        self.registry.remove(&fd);
+        Ok(())
     }
 }
 
@@ -274,14 +275,12 @@ impl Driver {
         match op_type {
             None => {}
             Some(OpType::Fd(fds)) => {
-                let mut pushed = false;
                 for fd in fds {
-                    let entry = self.state.cancel_one(key.clone(), fd);
-                    if !pushed && let Some(entry) = entry {
-                        self.cancelled.push(entry);
-                        pushed = true;
+                    if let Err(e) = self.state.remove_one(&key, fd) {
+                        warn!("failed to deregister fd {fd} of a cancelled op: {e}");
                     }
                 }
+                self.cancelled.push(Entry::new_cancelled(key));
             }
             #[cfg(aio)]
             Some(OpType::Aio(aiocbp)) => {
@@ -306,7 +305,7 @@ impl Driver {
                     // if submission fails, remove all previously submitted fds.
                     if let Err(e) = res {
                         args.into_iter().for_each(|arg| {
-                            // we don't care about renew errors
+                            // we don't care about cleanup errors
                             let _ = self.state.remove_one(&key, arg.fd);
                         });
                         return Poll::Ready(Err(e));
@@ -324,6 +323,7 @@ impl Driver {
             Decision::Aio(AioArg { mut aiocbp, submit }) => {
                 let aiocb = unsafe { aiocbp.as_mut() };
                 let user_data = key.as_raw();
+                debug_assert_eq!(user_data & 1, 0, "op pointers must not look like fd keys");
                 #[cfg(freebsd)]
                 {
                     // sigev_notify_kqueue
@@ -393,7 +393,9 @@ impl Driver {
 impl PollState {
     #[allow(clippy::blocks_in_conditions)]
     fn poll_one(&mut self, event: Event, fd: RawFd) -> io::Result<()> {
-        let queue = self.get_queue(fd);
+        let Some(queue) = self.try_get_queue(fd) else {
+            return Ok(());
+        };
 
         if let Some((key, _)) = queue.pop_interest(&event)
             && let mut op = key.borrow()
@@ -405,7 +407,6 @@ impl PollState {
                 Poll::Pending => {
                     let extra = op.extra_mut().as_poll_mut();
                     extra.reset();
-                    // `FdQueue` may have been removed, need to submit again
                     for t in extra.track.iter() {
                         let res = unsafe { self.submit_front(key.clone(), t.arg) };
                         if let Err(e) = res {
@@ -424,9 +425,15 @@ impl PollState {
             };
         }
 
-        let renew_event = self.get_queue(fd).event();
-        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-        self.renew(fd, renew_event)
+        // Keep the registration for the next wait.
+        let Self {
+            registry, notify, ..
+        } = self;
+        let queue = &registry[&fd];
+        if queue.is_empty() {
+            return Ok(());
+        }
+        unsafe { arm(&notify.poll, fd, queue, true) }
     }
 }
 
@@ -465,48 +472,36 @@ impl PollState {
     fn poll_events(&mut self, events: &Events) -> io::Result<()> {
         for event in events.iter() {
             trace!("receive {} for {:?}", event.key, event);
-            // SAFETY: user_data is promised to be valid.
-            let key = unsafe { BorrowedKey::from_raw(event.key) };
-            let mut op = key.borrow();
-            let op_type = op.carrier.op_type();
-            match op_type {
-                None => {
-                    // On epoll, multiple event may be received even if it
-                    // is registered as one-shot. It
-                    // is safe to ignore it.
-                    trace!("op {} is completed", event.key);
-                }
-                Some(OpType::Fd(_)) => {
-                    // FIXME: This should not happen
-                    let Some(fd) = op.extra().as_poll().next_fd() else {
-                        continue;
-                    };
-                    drop(op);
-                    self.poll_one(event, fd)?;
-                }
+            match key_fd(event.key) {
+                Some(fd) => self.poll_one(event, fd)?,
                 #[cfg(aio)]
-                Some(OpType::Aio(aiocbp)) => {
-                    drop(op);
-                    let err = unsafe { libc::aio_error(aiocbp.as_ptr()) };
-                    let res = match err {
-                        // If the user_data is reused but the previously
-                        // registered event still emits (for example, HUP in
-                        // epoll; however it is impossible now because we
-                        // only use AIO on FreeBSD), we'd better ignore the
-                        // current one and wait for the real event.
-                        libc::EINPROGRESS => {
-                            trace!("op {} is not completed", key.as_raw());
-                            continue;
-                        }
-                        _ => syscall!(libc::aio_return(aiocbp.as_ptr())),
-                    };
-                    let key = unsafe { ErasedKey::from_raw(event.key) };
-                    Entry::new(key, res).notify()
-                }
+                None => Self::poll_aio(event.key),
+                #[cfg(not(aio))]
+                None => unreachable!("only fds are registered without AIO"),
             }
         }
 
         Ok(())
+    }
+
+    #[cfg(aio)]
+    fn poll_aio(user_data: usize) {
+        use crate::key::BorrowedKey;
+
+        // SAFETY: user_data is promised to be valid.
+        let key = unsafe { BorrowedKey::from_raw(user_data) };
+        let Some(OpType::Aio(aiocbp)) = key.borrow().carrier.op_type() else {
+            unreachable!("only AIO ops are registered by pointer");
+        };
+        let res = match unsafe { libc::aio_error(aiocbp.as_ptr()) } {
+            libc::EINPROGRESS => {
+                trace!("op {user_data} is not completed");
+                return;
+            }
+            _ => syscall!(libc::aio_return(aiocbp.as_ptr())),
+        };
+        let key = unsafe { ErasedKey::from_raw(user_data) };
+        Entry::new(key, res).notify()
     }
 }
 
@@ -529,11 +524,13 @@ impl AsRawFd for Driver {
 impl Drop for Driver {
     fn drop(&mut self) {
         let deadline = Instant::now() + self.drop_timeout;
-        for fd in self.state.registry.keys() {
-            unsafe {
-                let fd = BorrowedFd::borrow_raw(*fd);
-                self.state.poller().delete(fd).ok();
+        for (fd, queue) in &self.state.registry {
+            // Entries without ops may name closed fds.
+            if queue.is_empty() {
+                continue;
             }
+            let fd = unsafe { BorrowedFd::borrow_raw(*fd) };
+            self.state.poller().delete(fd).ok();
         }
         self.pool.drain_for_drop(deadline);
     }
