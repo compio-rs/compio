@@ -69,7 +69,7 @@ slotmap = { workspace = true, optional = true }
 polling = "3.3.0"
 
 [target.'cfg(unix)'.dependencies]
-smallvec = { workspace = true, features = ["union"] }
+smallvec = { workspace = true }
 libc = { workspace = true }
 rustix = { workspace = true, features = ["fs", "pipe"] }
 
