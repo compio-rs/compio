@@ -547,13 +547,18 @@ impl Driver {
             self.flags.remove(DriverFlags::NEED_PUSH_NOTIFIER);
         }
 
-        if self.inner.params().is_setup_iopoll() {
-            self.poll_iopoll(timeout, need_wait)?;
+        let res = if self.inner.params().is_setup_iopoll() {
+            self.poll_iopoll(timeout, need_wait)
         } else if self.needs_enter(timeout, need_wait) {
-            self.submit_auto(timeout, need_wait)?;
-        }
+            self.submit_auto(timeout, need_wait)
+        } else {
+            Ok(())
+        };
 
+        // Tasks run after a timed-out poll too, so the driver is awake either
+        // way and their wakes need not write the eventfd.
         self.notifier.set_awake();
+        res?;
         self.poll_entries();
         self.notifier.set_awake();
 
