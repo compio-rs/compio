@@ -84,6 +84,7 @@ jobs:
         uses: ./.github/actions/macos
         with:
           nextest: 'true'
+          python: ${{ contains(matrix.setup.features, 'py-dynamic-openssl') }}
           toolchain: ${{ matrix.toolchain != 'nightly' && matrix.toolchain || '' }}
           command: |
             TOOLCHAIN='${{ matrix.toolchain }}' TARGET='' FEATURES='${{ matrix.setup.features }}' \

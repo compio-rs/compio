@@ -10,6 +10,9 @@ inputs:
   nextest:
     description: Install the macOS build of cargo-nextest in the guest.
     default: 'false'
+  python:
+    description: Install a conda-forge Python that dynamically links OpenSSL 3 and use it for PyO3.
+    default: 'false'
 runs:
   using: composite
   steps:
@@ -27,15 +30,25 @@ runs:
           if [ -n "${SSL_CERT_FILE:-}" ]; then
             export CARGO_HTTP_SSL_CAINFO="$SSL_CERT_FILE"
           fi
-          # PyO3 links the guest's only Python, Xcode's Python3.framework, whose
-          # install name is `@rpath/...`. Add the framework directory as an rpath
-          # so test and doctest binaries can load it.
-          py_framework_dir=$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("PYTHONFRAMEWORKPREFIX") or "")' 2>/dev/null || true)
-          if [ -n "$py_framework_dir" ]; then
-            export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-rpath,$py_framework_dir"
-            export RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -C link-arg=-Wl,-rpath,$py_framework_dir"
-          fi
           tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/compio-rust.XXXXXX")
+          if [ '${{ inputs.python }}' = true ]; then
+            # The guest only has Xcode's Python, whose `ssl` module is not built
+            # against a dynamically loadable OpenSSL. conda-forge's `_ssl` links
+            # `libssl.3.dylib`, so compio-py-dynamic-openssl can resolve symbols.
+            curl -fsSL https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-osx-arm64 -o "$tmp_dir/micromamba"
+            chmod +x "$tmp_dir/micromamba"
+            "$tmp_dir/micromamba" create -y -q --always-copy -r "$tmp_dir/mamba" -p "$HOME/compio-python" \
+              -c conda-forge 'python=3.13' 'openssl>=3'
+            export PATH="$HOME/compio-python/bin:$PATH"
+            PYO3_PYTHON="$HOME/compio-python/bin/python3"
+            export PYO3_PYTHON
+            "$PYO3_PYTHON" -c 'import ssl, sys; print(sys.executable, ssl.OPENSSL_VERSION)'
+            # conda-forge's libpython has the install name
+            # `@rpath/libpython3.13.dylib`, and PyO3 does not add an rpath for
+            # downstream test binaries. Add the env's lib directory explicitly.
+            export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-rpath,$HOME/compio-python/lib"
+            export RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -C link-arg=-Wl,-rpath,$HOME/compio-python/lib"
+          fi
           curl -fsSL https://static.rust-lang.org/rustup/dist/aarch64-apple-darwin/rustup-init -o "$tmp_dir/rustup-init"
           chmod +x "$tmp_dir/rustup-init"
           "$tmp_dir/rustup-init" -y --profile minimal --default-toolchain none --no-modify-path
