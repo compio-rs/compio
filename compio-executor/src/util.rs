@@ -132,7 +132,14 @@ mod test {
 
             let status = cmd.status().unwrap();
 
-            assert_eq!(status.signal(), Some(Signal::SIGABRT as i32), "{mode}");
+            // Apple's `abort()` falls back to a trap instruction when raising
+            // SIGABRT does not terminate the process, which happens under the
+            // iDroid macOS guest used in CI.
+            let signal = status.signal();
+            if cfg!(target_vendor = "apple") && signal == Some(Signal::SIGTRAP as i32) {
+                continue;
+            }
+            assert_eq!(signal, Some(Signal::SIGABRT as i32), "{mode}");
         }
     }
 }
