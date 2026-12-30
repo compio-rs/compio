@@ -178,3 +178,40 @@ fn splice_partially_pollable_fds() {
     drop(reader);
     std::fs::remove_file(&path).unwrap();
 }
+
+/// If one fd cannot be monitored but another fails to register for a different
+/// reason, that error must be reported instead of falling back to the blocking
+/// pool.
+#[cfg(target_os = "linux")]
+#[test]
+fn splice_other_registration_error() {
+    use std::os::fd::{AsFd, BorrowedFd, RawFd};
+
+    use compio_driver::op::{Splice, SpliceFlags};
+
+    /// A fd number that is not open in this process.
+    struct BadFd(RawFd);
+
+    impl AsFd for BadFd {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            // SAFETY: only passed to `epoll_ctl`, which rejects it with
+            // `EBADF`.
+            unsafe { BorrowedFd::borrow_raw(self.0) }
+        }
+    }
+
+    let mut driver = poll_driver();
+    let path = temp_path("splice-bad-fd");
+    std::fs::write(&path, b"hello world").unwrap();
+    let file = SharedFd::new(std::fs::File::open(&path).unwrap());
+    let op = Splice::new(file, -1, BadFd(1 << 20), -1, 11, SpliceFlags::empty());
+
+    match driver.push(op) {
+        PushEntry::Ready(BufResult(res, _op)) => {
+            assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::EBADF));
+        }
+        PushEntry::Pending(_) => panic!("`Splice` must not fall back to the blocking pool"),
+    }
+
+    std::fs::remove_file(&path).unwrap();
+}

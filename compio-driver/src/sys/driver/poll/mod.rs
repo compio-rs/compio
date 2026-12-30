@@ -303,6 +303,14 @@ impl PollState {
         self.registry.remove(&fd);
         Ok(removed)
     }
+
+    /// Remove the interests of `key` on all the fds in `args`.
+    fn remove_all(&mut self, key: &ErasedKey, args: &[WaitArg]) {
+        for arg in args {
+            // we don't care about cleanup errors
+            let _ = self.remove_one(key, arg.fd);
+        }
+    }
 }
 
 impl Driver {
@@ -345,27 +353,35 @@ impl Driver {
         instrument!(compio_log::Level::TRACE, "push", ?key);
         match { key.borrow().carrier.pre_submit()? } {
             Decision::Wait(args) => {
-                let mut registered = 0;
-                let mut first_err = None;
+                let mut registered = false;
+                let mut not_pollable = None;
                 for arg in args.iter().copied() {
                     // SAFETY: fd is from the OpCode.
                     match unsafe { self.state.submit(key.clone(), arg) } {
                         Ok(()) => {
-                            registered += 1;
+                            registered = true;
                             trace!("register {:?}", arg);
                         }
+                        // Keep trying the remaining fds: the fallback below is
+                        // only taken if none of them can be monitored.
+                        Err(e) if is_not_pollable(&e) => {
+                            trace!("fd {} cannot be monitored: {e}", arg.fd);
+                            not_pollable.get_or_insert(e);
+                        }
                         Err(e) => {
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
+                            // Any other error is reported as is, after removing
+                            // all previously submitted fds.
+                            self.state.remove_all(&key, &args);
+                            return Poll::Ready(Err(e));
                         }
                     }
                 }
-                if let Some(e) = first_err {
-                    // If any submission fails, remove all submitted fds.
-                    for arg in args.iter().copied() {
-                        // we don't care about cleanup errors
-                        let _ = self.state.remove_one(&key, arg.fd);
+                if let Some(e) = not_pollable {
+                    // Some fds could still wake the operation up, so it must
+                    // not be executed blindly.
+                    if registered {
+                        self.state.remove_all(&key, &args);
+                        return Poll::Ready(Err(e));
                     }
                     // None of the fds can be monitored for readiness (e.g. it
                     // is a regular file or `/dev/null`, which `epoll`/`kqueue`
@@ -373,12 +389,9 @@ impl Driver {
                     // up. Run it on the blocking pool like a blocking call: it
                     // either completes immediately or blocks the worker thread,
                     // which is what a blocking call would do anyway.
-                    if registered == 0 && is_not_pollable(&e) {
-                        trace!("fds cannot be monitored ({e}), run on the blocking pool");
-                        self.push_blocking(key);
-                        return Poll::Pending;
-                    }
-                    return Poll::Ready(Err(e));
+                    trace!("fds cannot be monitored ({e}), run on the blocking pool");
+                    self.push_blocking(key);
+                    return Poll::Pending;
                 }
                 key.borrow().extra_mut().as_poll_mut().set_args(args);
                 Poll::Pending
