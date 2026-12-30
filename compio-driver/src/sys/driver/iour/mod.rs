@@ -205,6 +205,15 @@ impl Driver {
             1
         };
 
+        // Nothing to submit and nothing to wait for: completions are already
+        // in the shared CQ, so `enter` would be a no-op.
+        if want_sqe == 0 && self.flags.contains(DriverFlags::SKIP_EMPTY_ENTER) {
+            let sq = self.inner.submission();
+            if sq.is_empty() && !sq.cq_overflow() && !sq.taskrun() {
+                return Ok(());
+            }
+        }
+
         // Only a wait that can actually sleep is charged as iowait; a zero
         // timeout (the drain calls from `push_raw`/`flush`) returns
         // immediately, so it keeps the plain combined path.
@@ -457,22 +466,6 @@ impl Driver {
         !succeed | self.notifier.reset()
     }
 
-    fn needs_enter(&mut self, timeout: Option<Duration>, need_wait: bool) -> bool {
-        // A zero timeout alone can still request a completion or report a
-        // timeout.
-        if !self.in_flight.is_empty()
-            || need_wait
-            || timeout != Some(Duration::ZERO)
-            || !self.flags.contains(DriverFlags::SKIP_EMPTY_ENTER)
-        {
-            return true;
-        }
-
-        // Notifier and cancellation SQEs are not tracked in `in_flight`.
-        let sq = self.inner.submission();
-        !sq.is_empty() || sq.cq_overflow() || sq.taskrun()
-    }
-
     pub fn poll(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         instrument!(compio_log::Level::TRACE, "poll", ?timeout);
 
@@ -496,11 +489,7 @@ impl Driver {
             self.flags.remove(DriverFlags::NEED_PUSH_NOTIFIER);
         }
 
-        let res = if self.needs_enter(timeout, need_wait) {
-            self.submit_auto(timeout, need_wait)
-        } else {
-            Ok(())
-        };
+        let res = self.submit_auto(timeout, need_wait);
 
         // Tasks run after a timed-out poll too, so the driver is awake either
         // way and their wakes need not write the eventfd.
