@@ -193,10 +193,7 @@ impl<const N: usize> IoBuf for arrayvec::ArrayVec<u8, N> {
 }
 
 #[cfg(feature = "smallvec")]
-impl<const N: usize> IoBuf for smallvec::SmallVec<[u8; N]>
-where
-    [u8; N]: smallvec::Array<Item = u8>,
-{
+impl<const N: usize> IoBuf for smallvec::SmallVec<u8, N> {
     fn as_init(&self) -> &[u8] {
         self
     }
@@ -354,10 +351,10 @@ impl From<ReserveExactError> for std::io::Error {
 mod smallvec_err {
     use std::{error::Error, fmt::Display};
 
-    use smallvec::CollectionAllocErr;
+    use smallvec::SmallVecError;
 
     #[derive(Debug)]
-    pub(super) struct SmallVecErr(pub CollectionAllocErr);
+    pub(super) struct SmallVecErr(pub SmallVecError);
 
     impl Display for SmallVecErr {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -703,10 +700,7 @@ impl<const N: usize> IoBufMut for arrayvec::ArrayVec<u8, N> {
 }
 
 #[cfg(feature = "smallvec")]
-impl<const N: usize> IoBufMut for smallvec::SmallVec<[u8; N]>
-where
-    [u8; N]: smallvec::Array<Item = u8>,
-{
+impl<const N: usize> IoBufMut for smallvec::SmallVec<u8, N> {
     unsafe fn as_uninit(&mut self) -> &mut [MaybeUninit<u8>] {
         let ptr = self.as_mut_ptr() as *mut MaybeUninit<u8>;
         let cap = self.capacity();
@@ -896,10 +890,7 @@ impl<const N: usize> SetLen for arrayvec::ArrayVec<u8, N> {
 }
 
 #[cfg(feature = "smallvec")]
-impl<const N: usize> SetLen for smallvec::SmallVec<[u8; N]>
-where
-    [u8; N]: smallvec::Array<Item = u8>,
-{
+impl<const N: usize> SetLen for smallvec::SmallVec<u8, N> {
     unsafe fn set_len(&mut self, len: usize) {
         if (**self).buf_len() < len {
             unsafe { self.set_len(len) };
@@ -942,10 +933,7 @@ impl<T: IoBufMut, const N: usize> SetLen for arrayvec::ArrayVec<T, N> {
 }
 
 #[cfg(feature = "smallvec")]
-impl<T: IoBufMut, const N: usize> SetLen for smallvec::SmallVec<[T; N]>
-where
-    [T; N]: smallvec::Array<Item = T>,
-{
+impl<T: IoBufMut, const N: usize> SetLen for smallvec::SmallVec<T, N> {
     unsafe fn set_len(&mut self, len: usize) {
         unsafe { default_set_len(self.iter_mut(), len) }
     }
@@ -999,7 +987,7 @@ mod test {
     #[test]
     #[cfg(feature = "smallvec")]
     fn test_smallvec_reserve() {
-        let mut buf = smallvec::SmallVec::<[u8; 8]>::new();
+        let mut buf = smallvec::SmallVec::<u8, 8>::new();
         IoBufMut::reserve(&mut buf, 10).unwrap();
         assert!(buf.capacity() >= 10);
     }

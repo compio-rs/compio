@@ -108,7 +108,7 @@ pub(crate) trait Carry {
 impl OpType {
     /// Create an [`OpType::Fd`] with one [`RawFd`].
     pub fn fd(fd: RawFd) -> Self {
-        Self::Fd(Multi::from_buf([fd]))
+        Self::Fd(Multi::inline([fd]))
     }
 
     /// Create an [`OpType::Fd`] with multiple [`RawFd`]s.
@@ -142,7 +142,7 @@ impl<T: crate::OpCode> Carry for Carrier<T> {
 impl Decision {
     /// Decide to wait for the given fd with the given interest.
     pub fn wait_for(fd: RawFd, interest: Interest) -> Self {
-        Self::Wait(Multi::from_buf([WaitArg { fd, interest }]))
+        Self::Wait(Multi::inline([WaitArg { fd, interest }]))
     }
 
     /// Decide to wait for many fds.

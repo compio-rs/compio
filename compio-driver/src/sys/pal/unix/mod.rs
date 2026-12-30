@@ -57,7 +57,7 @@ impl<T: AsSocketState> AsSocketState for crate::SharedFd<T> {
 pub mod reexport {}
 
 /// One item in local or more items on heap.
-pub type Multi<T> = SmallVec<[T; 1]>;
+pub type Multi<T> = SmallVec<T, 1>;
 
 /// The interest to poll a file descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

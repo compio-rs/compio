@@ -113,10 +113,7 @@ impl<T: IoBuf, const N: usize> IoVectoredBuf for arrayvec::ArrayVec<T, N> {
 }
 
 #[cfg(feature = "smallvec")]
-impl<T: IoBuf, const N: usize> IoVectoredBuf for smallvec::SmallVec<[T; N]>
-where
-    [T; N]: smallvec::Array<Item = T>,
-{
+impl<T: IoBuf, const N: usize> IoVectoredBuf for smallvec::SmallVec<T, N> {
     fn iter_slice(&self) -> impl Iterator<Item = &[u8]> {
         self.iter().map(|buf| buf.as_init())
     }
@@ -235,10 +232,7 @@ impl<T: IoBufMut, const N: usize> IoVectoredBufMut for arrayvec::ArrayVec<T, N> 
 }
 
 #[cfg(feature = "smallvec")]
-impl<T: IoBufMut, const N: usize> IoVectoredBufMut for smallvec::SmallVec<[T; N]>
-where
-    [T; N]: smallvec::Array<Item = T>,
-{
+impl<T: IoBufMut, const N: usize> IoVectoredBufMut for smallvec::SmallVec<T, N> {
     unsafe fn iter_uninit_slice(&mut self) -> impl Iterator<Item = &mut [MaybeUninit<u8>]> {
         self.iter_mut().map(|buf| unsafe { buf.as_uninit() })
     }
