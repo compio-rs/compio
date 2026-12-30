@@ -27,6 +27,14 @@ runs:
           if [ -n "${SSL_CERT_FILE:-}" ]; then
             export CARGO_HTTP_SSL_CAINFO="$SSL_CERT_FILE"
           fi
+          # PyO3 links the guest's only Python, Xcode's Python3.framework, whose
+          # install name is `@rpath/...`. Add the framework directory as an rpath
+          # so test and doctest binaries can load it.
+          py_framework_dir=$(python3 -c 'import sysconfig; print(sysconfig.get_config_var("PYTHONFRAMEWORKPREFIX") or "")' 2>/dev/null || true)
+          if [ -n "$py_framework_dir" ]; then
+            export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-rpath,$py_framework_dir"
+            export RUSTDOCFLAGS="${RUSTDOCFLAGS:-} -C link-arg=-Wl,-rpath,$py_framework_dir"
+          fi
           tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/compio-rust.XXXXXX")
           curl -fsSL https://static.rust-lang.org/rustup/dist/aarch64-apple-darwin/rustup-init -o "$tmp_dir/rustup-init"
           chmod +x "$tmp_dir/rustup-init"
