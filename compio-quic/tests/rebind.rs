@@ -364,7 +364,8 @@ async fn server_rebind_loses_connections() {
 }
 
 /// A server that forbids migration drops the client's packets from the new
-/// address, so the connection times out.
+/// address. It keeps sending to the old one, which the client still reads
+/// from, but its acks never arrive, so the connection is lost.
 #[compio_macros::test]
 async fn rebind_against_server_disabling_migration() {
     let _guard = subscribe();
@@ -376,18 +377,72 @@ async fn rebind_against_server_disabling_migration() {
         .await
         .unwrap();
     let client = Endpoint::client("127.0.0.1:0").await.unwrap();
+    let old_client_addr = client.local_addr().unwrap();
     let (server_conn, client_conn) = connected(&server, &client, client_config).await;
 
     client
         .rebind(UdpSocket::bind("127.0.0.1:0").await.unwrap())
         .unwrap();
 
+    // Only the old socket can receive this.
+    let mut send = server_conn.open_uni().unwrap();
+    send.write_all(b"old-path").await.unwrap();
+    send.finish().unwrap();
+    let mut recv = timeout(Duration::from_secs(5), client_conn.accept_uni())
+        .await
+        .expect("the old socket stopped receiving after the rebind")
+        .unwrap();
+    let (_, buf) = recv.read_to_end(vec![]).await.unwrap();
+    assert_eq!(buf, b"old-path");
+    assert_eq!(server_conn.remote_address(), old_client_addr);
+
+    // The server either times out and answers with a stateless reset, or the
+    // client times out first.
     let err = timeout(Duration::from_secs(5), client_conn.closed())
         .await
-        .expect("the client connection did not time out");
-    assert_eq!(err, ConnectionError::TimedOut);
+        .expect("the client connection was not lost");
+    assert!(
+        matches!(err, ConnectionError::TimedOut | ConnectionError::Reset),
+        "unexpected error: {err:?}"
+    );
 
-    drop((client_conn, server_conn));
+    drop((send, recv, client_conn, server_conn));
+    client.shutdown().await.unwrap();
+    server.shutdown().await.unwrap();
+}
+
+/// Datagrams sent to the old address before the peer notices the migration
+/// still arrive, as in quinn.
+#[compio_macros::test]
+async fn rebind_keeps_receiving_on_old_socket() {
+    let _guard = subscribe();
+    let (server_config, client_config) = config_pair(None);
+    let server = Endpoint::server("127.0.0.1:0", server_config)
+        .await
+        .unwrap();
+    let client = Endpoint::client("127.0.0.1:0").await.unwrap();
+    let old_client_addr = client.local_addr().unwrap();
+    let (server_conn, client_conn) = connected(&server, &client, client_config).await;
+
+    let new_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let new_client_addr = new_socket.local_addr().unwrap();
+    client.rebind(new_socket).unwrap();
+
+    // The old address is still held while no connection packet has arrived
+    // on the new socket...
+    assert!(UdpSocket::bind(old_client_addr).await.is_err());
+
+    // ...and released once one has.
+    let mut send = client_conn.open_uni().unwrap();
+    send.write_all(b"new-path").await.unwrap();
+    send.finish().unwrap();
+    let mut recv = server_conn.accept_uni().await.unwrap();
+    let (_, buf) = recv.read_to_end(vec![]).await.unwrap();
+    assert_eq!(buf, b"new-path");
+    assert_eq!(server_conn.remote_address(), new_client_addr);
+    wait_unbound(old_client_addr).await;
+
+    drop((send, recv, client_conn, server_conn));
     client.shutdown().await.unwrap();
     server.shutdown().await.unwrap();
 }

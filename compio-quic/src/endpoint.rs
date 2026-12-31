@@ -44,7 +44,9 @@ struct EndpointState {
     close: Option<(VarInt, Bytes)>,
     incoming: VecDeque<quinn_proto::Incoming>,
     on_incoming: Event,
-    responses: VecDeque<(Vec<u8>, Transmit)>,
+    // Sent from the socket the request arrived on, or the current one if
+    // `None`.
+    responses: VecDeque<(Vec<u8>, Transmit, Option<Shared<Socket>>)>,
     driver_waker: Option<Waker>,
     stats: EndpointStats,
 }
@@ -64,12 +66,17 @@ pub struct EndpointStats {
 }
 
 impl EndpointState {
-    fn handle_data(&mut self, meta: RecvMeta, buf: &[u8]) {
+    /// Returns whether any datagram belonged to a known connection.
+    ///
+    /// `via` is the socket the data arrived on if it is not the current one,
+    /// so that responses leave from the address the peer sent to.
+    fn handle_data(&mut self, meta: RecvMeta, buf: &[u8], via: Option<&Shared<Socket>>) -> bool {
         // Empty UDP datagrams are not valid QUIC packets. Calling
         // `chunks(0)` would panic with "chunk size must be non-zero".
         if meta.len == 0 {
-            return;
+            return false;
         }
+        let mut received_connection_packet = false;
         let now = crate::now();
         for data in buf[..meta.len]
             .chunks(meta.stride.min(meta.len))
@@ -89,26 +96,34 @@ impl EndpointState {
                         self.incoming.push_back(incoming);
                     } else {
                         let transmit = self.endpoint.refuse(incoming, &mut resp_buf);
-                        self.respond(resp_buf, transmit);
+                        self.respond_via(resp_buf, transmit, via);
                     }
                 }
                 Some(DatagramEvent::ConnectionEvent(ch, event)) => {
+                    received_connection_packet = true;
                     let _ = self
                         .connections
                         .get(&ch)
                         .unwrap()
                         .send(ConnectionEvent::Proto(event));
                 }
-                Some(DatagramEvent::Response(transmit)) => self.respond(resp_buf, transmit),
+                Some(DatagramEvent::Response(transmit)) => {
+                    self.respond_via(resp_buf, transmit, via)
+                }
                 None => {}
             }
         }
+        received_connection_packet
     }
 
     fn respond(&mut self, buf: Vec<u8>, transmit: Transmit) {
+        self.respond_via(buf, transmit, None);
+    }
+
+    fn respond_via(&mut self, buf: Vec<u8>, transmit: Transmit, via: Option<&Shared<Socket>>) {
         // The driver only exits with handles left after a fatal socket error.
         if !self.driver_exited && self.responses.len() < MAX_RESPONSES {
-            self.responses.push_back((buf, transmit));
+            self.responses.push_back((buf, transmit, via.cloned()));
             self.wake_driver();
         }
     }
@@ -354,8 +369,8 @@ impl EndpointInner {
 
         let previous = (previous, self.socket.replace(socket));
 
-        // Wake the driver so it abandons the pending recv on the old socket
-        // and arms one on the new socket.
+        // Wake the driver so it arms a recv on the new socket. It keeps
+        // receiving on the old one until traffic arrives on the new one.
         state.socket_generation = state.socket_generation.wrapping_add(1);
         state.wake_driver();
 
@@ -365,7 +380,8 @@ impl EndpointInner {
             let _ = connection.send(ConnectionEvent::Rebind);
         }
         drop(state);
-        // Closes the old fd here if nothing else holds it, outside the lock.
+        // Released outside the lock; the driver and in-flight sends may still
+        // hold the old socket.
         drop(previous);
         Ok(())
     }
@@ -407,10 +423,15 @@ impl EndpointInner {
             let state = self.state.lock();
             (state.socket_generation, Shared::new(self.socket.current()))
         };
-        let mut recv = pin!(recv_on(
+        let mut recv = pin!(Some(recv_on(
             socket.clone(),
             Vec::with_capacity(self.recv_buffer_size(&socket)),
-        ));
+        )));
+        // As in quinn, the socket replaced by the latest `rebind` still
+        // receives until a connection packet arrives on the new one, so
+        // datagrams already on their way to the old address are not lost.
+        let mut prev_recv = pin!(None);
+        let mut prev_socket: Option<Shared<Socket>> = None;
         let mut events = self.events.1.stream();
         let mut responding = Vec::<LocalBoxFuture<'static, ()>>::new();
 
@@ -419,13 +440,15 @@ impl EndpointInner {
             let mut handled = 0;
             let closing_now = {
                 let mut state = self.state.lock();
-                // A socket change is applied before the next receive, so a
-                // pending recv on the old socket is dropped right away.
                 if state.socket_generation != socket_generation {
                     socket_generation = state.socket_generation;
-                    socket = Shared::new(self.socket.current());
+                    // The current recv becomes the previous one, dropping the
+                    // socket from any rebind before it.
+                    std::mem::swap(&mut recv, &mut prev_recv);
+                    let new_socket = Shared::new(self.socket.current());
+                    prev_socket = Some(std::mem::replace(&mut socket, new_socket));
                     let buf = Vec::with_capacity(self.recv_buffer_size(&socket));
-                    recv.set(recv_on(socket.clone(), buf));
+                    recv.set(Some(recv_on(socket.clone(), buf)));
                 }
                 while handled < IO_LOOP_BOUND
                     && let Poll::Ready(Some((ch, event))) = events.poll_next_unpin(cx)
@@ -437,23 +460,55 @@ impl EndpointInner {
             };
             let mut keep_going = handled == IO_LOOP_BOUND;
 
-            // Drain fully, or the socket may overflow while others run.
-            while !closing_now && let Poll::Ready(BufResult(res, buf)) = recv.as_mut().poll(cx) {
+            // Errors on the old socket only end its use, as in quinn.
+            while !closing_now
+                && let Some(prev) = &prev_socket
+                && let Some(fut) = prev_recv.as_mut().as_pin_mut()
+                && let Poll::Ready(BufResult(res, buf)) = fut.poll(cx)
+            {
                 match res {
-                    Ok(Some(meta)) => self.state.lock().handle_data(meta, &buf),
+                    Ok(Some(meta)) => {
+                        self.state.lock().handle_data(meta, &buf, Some(prev));
+                    }
+                    Ok(None) => {}
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                    Err(_) => {
+                        prev_recv.set(None);
+                        prev_socket = None;
+                        break;
+                    }
+                }
+                prev_recv.set(Some(recv_on(prev.clone(), buf)));
+            }
+
+            // Drain fully, or the socket may overflow while others run.
+            while !closing_now
+                && let Poll::Ready(BufResult(res, buf)) =
+                    recv.as_mut().as_pin_mut().expect("always armed").poll(cx)
+            {
+                match res {
+                    Ok(Some(meta)) => {
+                        if self.state.lock().handle_data(meta, &buf, None) && prev_socket.is_some()
+                        {
+                            // Traffic arrived on the new socket, so the old
+                            // one is no longer needed.
+                            prev_recv.set(None);
+                            prev_socket = None;
+                        }
+                    }
                     Ok(None) => {}
                     Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
                     Err(e) => return Poll::Ready(Err(e)),
                 }
-                recv.set(recv_on(socket.clone(), buf));
+                recv.set(Some(recv_on(socket.clone(), buf)));
             }
 
             {
                 let mut state = self.state.lock();
                 while responding.len() < MAX_RESPONSES
-                    && let Some((buf, transmit)) = state.responses.pop_front()
+                    && let Some((buf, transmit, via)) = state.responses.pop_front()
                 {
-                    let socket = socket.clone();
+                    let socket = via.unwrap_or_else(|| socket.clone());
                     responding.push(Box::pin(async move {
                         socket.send(buf, &transmit).await;
                     }));
@@ -702,10 +757,11 @@ impl Endpoint {
     ///
     /// Each connection moves to a fresh connection ID if the peer issued one,
     /// and probes the new path right away. The peer validates the new path
-    /// (PATH_CHALLENGE/PATH_RESPONSE, [RFC 9000 §9]). The old socket stops
-    /// receiving immediately, so datagrams still in flight to it are lost and
-    /// recovered by retransmission. It is closed once in-flight sends on it
-    /// finish.
+    /// (PATH_CHALLENGE/PATH_RESPONSE, [RFC 9000 §9]). As in quinn, the old
+    /// socket keeps receiving until a packet for a connection arrives on the
+    /// new one, or the next rebind, so datagrams already sent to the old
+    /// address are not lost. It is closed after that, once in-flight sends on
+    /// it finish.
     ///
     /// Rebinding is meant for clients, e.g. after a network change. Some
     /// connections may not survive it:
@@ -713,7 +769,7 @@ impl Endpoint {
     ///   connections only while its peers can still reach it at the address
     ///   they know; otherwise they time out.
     /// - A server that sent the `disable_active_migration` transport parameter
-    ///   drops packets from the new address, so the connection times out.
+    ///   drops packets from the new address, so the connection is lost.
     /// - Pending incoming connections and connections to peers that are
     ///   unreachable from the new address are lost.
     ///
