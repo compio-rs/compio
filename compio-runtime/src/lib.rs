@@ -441,6 +441,7 @@ pub struct RuntimeBuilder {
     sync_queue_size: usize,
     local_queue_size: usize,
     event_interval: u32,
+    tick_interval: Option<Duration>,
 }
 
 impl Default for RuntimeBuilder {
@@ -455,6 +456,7 @@ impl RuntimeBuilder {
         Self {
             proactor_builder: ProactorBuilder::new(),
             event_interval: 61,
+            tick_interval: None,
             sync_queue_size: 64,
             local_queue_size: 64,
             thread_affinity: HashSet::new(),
@@ -479,6 +481,18 @@ impl RuntimeBuilder {
     /// A scheduler “tick” roughly corresponds to one poll invocation on a task.
     pub fn event_interval(&mut self, val: usize) -> &mut Self {
         self.event_interval = val as _;
+        self
+    }
+
+    /// Sets a target for the time spent polling tasks per scheduler tick.
+    ///
+    /// By default the poll limit is fixed. Setting a target starts the first
+    /// tick at one poll. The scheduler then adjusts the limit up to
+    /// [`event_interval`](Self::event_interval) using the system clock.
+    ///
+    /// A zero target limits ticks to one poll.
+    pub fn tick_interval(&mut self, target: Duration) -> &mut Self {
+        self.tick_interval = Some(target);
         self
     }
 
@@ -509,18 +523,20 @@ impl RuntimeBuilder {
             sync_queue_size,
             local_queue_size,
             event_interval,
+            tick_interval,
         } = self;
 
         if !thread_affinity.is_empty() {
             bind_to_cpu_set(thread_affinity);
         }
         let driver = proactor_builder.build()?;
-        let executor = Executor::with_config(ExecutorConfig {
+        let mut executor = Executor::with_config(ExecutorConfig {
             max_interval: *event_interval,
             sync_queue_size: *sync_queue_size,
             local_queue_size: *local_queue_size,
             waker: Some(driver.waker()),
         });
+        executor.set_tick_interval(*tick_interval);
         Ok(Runtime {
             executor: Rc::new(executor),
             driver: Rc::new(RefCell::new(driver)),

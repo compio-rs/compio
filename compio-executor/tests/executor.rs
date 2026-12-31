@@ -5,7 +5,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use compio_executor::{Executor, JoinError, JoinHandle};
+use compio_executor::{Executor, ExecutorConfig, JoinError, JoinHandle};
 
 std::thread_local! {
     static EXE: Executor = Executor::new();
@@ -95,6 +95,33 @@ fn test_executor_runs_to_completion() {
         assert_eq!(values.iter().filter(|(t, _)| *t == "a").count(), 5);
         assert_eq!(values.iter().filter(|(t, _)| *t == "b").count(), 3);
     });
+}
+
+#[test]
+fn test_set_tick_interval() {
+    let mut exe = Executor::with_config(ExecutorConfig {
+        max_interval: 3,
+        ..Default::default()
+    });
+    let polls = std::rc::Rc::new(Cell::new(0));
+    let count = polls.clone();
+    exe.spawn(std::future::poll_fn(move |cx| {
+        count.set(count.get() + 1);
+        cx.waker().wake_by_ref();
+        Poll::<()>::Pending
+    }))
+    .detach();
+
+    assert!(exe.tick());
+    assert_eq!(polls.replace(0), 3);
+
+    exe.set_tick_interval(Some(std::time::Duration::ZERO));
+    assert!(exe.tick());
+    assert_eq!(polls.replace(0), 1);
+
+    exe.set_tick_interval(None);
+    assert!(exe.tick());
+    assert_eq!(polls.replace(0), 3);
 }
 
 #[test]
