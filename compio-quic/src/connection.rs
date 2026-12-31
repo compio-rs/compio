@@ -278,8 +278,8 @@ impl ConnectionInner {
         let mut timer = Timer::new();
         let mut event_stream = self.events_rx.stream();
         let mut transmitter = Transmitter::new();
-        // In-flight sends share this snapshot, so a GSO failure they detect
-        // sticks until the next rebind.
+        // Refreshed on `Rebind`; shared by in-flight sends so a send does not
+        // clone the socket.
         let mut current = Shared::new(socket.current());
 
         future::poll_fn(|cx| {

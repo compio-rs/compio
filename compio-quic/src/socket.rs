@@ -9,19 +9,15 @@
 //! [quinn-rs/quinn#1516]: https://github.com/quinn-rs/quinn/pull/1516
 
 use std::{
-    future::{Future, poll_fn},
+    future::Future,
     io,
-    mem::ManuallyDrop,
     net::{IpAddr, SocketAddr},
-    ptr,
     sync::atomic::Ordering,
-    task::Poll,
 };
 
 use compio_buf::{BufResult, IntoInner, IoBuf, IoBufExt, IoBufMut, buf_try};
 use compio_io::ancillary::{AncillaryBuf, AncillaryIter, CodecError, ReturnFlags};
 use compio_net::{UdpSocket, gro_segment_size, push_gso_segment_size};
-use futures_util::task::AtomicWaker;
 use quinn_proto::{EcnCodepoint, Transmit};
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock;
@@ -106,7 +102,10 @@ pub(crate) struct Socket {
     max_gro_segments: usize,
     max_gso_segments: usize,
     may_fragment: bool,
-    has_gso_error: AtomicBool,
+    only_v6: bool,
+    // Shared by all clones, like `UdpSocketState` in quinn-udp, so a GSO
+    // failure seen by one sender disables GSO for every user of the socket.
+    has_gso_error: Shared<AtomicBool>,
     #[cfg(freebsd)]
     encode_src_ip_v4: bool,
 }
@@ -218,7 +217,8 @@ impl Socket {
             max_gro_segments,
             max_gso_segments,
             may_fragment,
-            has_gso_error: AtomicBool::new(false),
+            only_v6,
+            has_gso_error: Shared::new(AtomicBool::new(false)),
             #[cfg(freebsd)]
             encode_src_ip_v4,
         })
@@ -232,6 +232,12 @@ impl Socket {
     #[inline]
     pub fn may_fragment(&self) -> bool {
         self.may_fragment
+    }
+
+    /// Whether the socket is IPv6 and refuses IPv4-mapped addresses.
+    #[inline]
+    pub fn only_v6(&self) -> bool {
+        self.only_v6
     }
 
     #[inline]
@@ -490,101 +496,49 @@ impl Clone for Socket {
             may_fragment: self.may_fragment,
             max_gro_segments: self.max_gro_segments,
             max_gso_segments: self.max_gso_segments,
-            has_gso_error: AtomicBool::new(self.has_gso_error.load(Ordering::Relaxed)),
+            only_v6: self.only_v6,
+            has_gso_error: self.has_gso_error.clone(),
             #[cfg(freebsd)]
             encode_src_ip_v4: self.encode_src_ip_v4,
         }
     }
 }
 
-/// State shared by the endpoint and all of its connections.
-#[derive(Debug)]
-struct SocketHandleInner {
-    socket: Mutex<Option<Socket>>,
-    /// Wakes the endpoint's receive loop when the socket is replaced. The
-    /// endpoint's shutdown waits on the handle count before taking the socket.
-    waker: AtomicWaker,
-}
-
 /// A handle to the endpoint's current socket.
 ///
-/// Replacing the socket affects every holder of the handle on its next
-/// operation, without having to update each connection individually. Snapshots
-/// taken by in-flight operations keep the old socket alive until they finish,
+/// Shared by the endpoint and all of its connections, which take a snapshot
+/// with [`current`](Self::current) and refresh it after a rebind. Snapshots
+/// held by in-flight operations keep the old socket open until they finish,
 /// after which its last reference closes it.
 #[derive(Debug, Clone)]
-pub(crate) struct SocketHandle(Shared<SocketHandleInner>);
+pub(crate) struct SocketHandle(Shared<Mutex<Socket>>);
 
 impl SocketHandle {
     pub(crate) fn new(socket: Socket) -> Self {
-        Self(Shared::new(SocketHandleInner {
-            socket: Mutex::new(Some(socket)),
-            waker: AtomicWaker::new(),
-        }))
+        Self(Shared::new(Mutex::new(socket)))
     }
 
     /// Take a snapshot of the current socket.
     pub(crate) fn current(&self) -> Socket {
-        self.0
-            .socket
-            .lock()
-            .as_ref()
-            .expect("socket already closed")
-            .clone()
+        self.0.lock().clone()
     }
 
     /// Replace the current socket, returning the previous one.
     pub(crate) fn replace(&self, socket: Socket) -> Socket {
-        let mut current = self.0.socket.lock();
-        current.replace(socket).expect("socket already closed")
+        std::mem::replace(&mut *self.0.lock(), socket)
     }
 
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.0
-            .socket
-            .lock()
-            .as_ref()
-            .expect("socket already closed")
-            .local_addr()
+        self.0.lock().local_addr()
     }
 
-    /// Close the current socket once all handles and in-flight operations have
-    /// finished with it.
-    pub(crate) async fn close(self) -> io::Result<()> {
-        let this = ManuallyDrop::new(self);
-        // SAFETY: `this` is not dropped here, and we're consuming the handle.
-        // The `Shared` reference is moved into `pending`.
-        let shared = unsafe { ptr::read(&this.0) };
-        let mut pending = Some(shared);
-        let inner = poll_fn(move |cx| {
-            let shared = match Shared::try_unwrap(pending.take().unwrap()) {
-                Ok(inner) => return Poll::Ready(inner),
-                Err(shared) => shared,
-            };
-
-            shared.waker.register(cx.waker());
-
-            match Shared::try_unwrap(shared) {
-                Ok(inner) => Poll::Ready(inner),
-                Err(shared) => {
-                    pending = Some(shared);
-                    Poll::Pending
-                }
-            }
-        })
-        .await;
-
-        let socket = inner.socket.lock().take().expect("socket already closed");
-        socket.close().await
-    }
-}
-
-impl Drop for SocketHandle {
-    fn drop(&mut self) {
-        if Shared::strong_count(&self.0) == 2 {
-            // The only other handle is the one held by `SocketHandle::close`.
-            self.0.waker.wake();
-        }
+    /// Close the current socket once every handle and snapshot of it is gone.
+    pub(crate) fn close(self) -> impl Future<Output = io::Result<()>> {
+        let socket = self.current();
+        drop(self);
+        // `UdpSocket::close` waits for all other references to the fd,
+        // including the one inside any remaining handle.
+        socket.close()
     }
 }
 

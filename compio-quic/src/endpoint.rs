@@ -308,23 +308,51 @@ impl EndpointInner {
     }
 
     fn rebind(&self, socket: UdpSocket) -> io::Result<()> {
+        // Configured from scratch, recomputing its GRO/GSO capacities and
+        // `may_fragment`.
+        let socket = Socket::new(socket)?;
         let ipv6 = socket.local_addr()?.is_ipv6();
+
         let mut state = self.state.lock();
-        if ipv6 != state.ipv6 {
+        // Without a driver nothing would ever read the new socket, and a
+        // stopping endpoint is already closing the current one.
+        if state.driver_exited {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "new socket's address family does not match the endpoint",
+                io::ErrorKind::NotConnected,
+                "endpoint driver has exited",
+            ));
+        }
+        if state.stopping {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "endpoint is shutting down",
             ));
         }
 
-        let socket = Socket::new(socket)?;
-        // The new socket is configured from scratch, recomputing its GRO/GSO
-        // capacities and `may_fragment`. `quinn_proto::Endpoint` takes
-        // `allow_mtud` only at construction and exposes no setter, so that
-        // initial value is kept.
-        let previous = self.socket.replace(socket);
-        state.ipv6 = ipv6;
-        drop(previous);
+        let previous = self.socket.current();
+        // A v6-only socket cannot reach the IPv4-mapped peers of a dual-stack
+        // one, and `connect` maps IPv4 remotes according to `state.ipv6`.
+        let dual_stack = |s: &Socket| ipv6 && !s.only_v6();
+        if ipv6 != state.ipv6 || (dual_stack(&previous) && !dual_stack(&socket)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "new socket cannot reach every address the current one can",
+            ));
+        }
+        if socket.may_fragment() != previous.may_fragment() {
+            // `quinn_proto::Endpoint` takes `allow_mtud` only at construction
+            // and has no setter, so the initial value stays in effect.
+            compio_log::warn!(
+                "rebound socket {} fragmentation, but MTU discovery keeps its initial setting",
+                if socket.may_fragment() {
+                    "allows"
+                } else {
+                    "forbids"
+                }
+            );
+        }
+
+        let previous = (previous, self.socket.replace(socket));
 
         // Wake the driver so it abandons the pending recv on the old socket
         // and arms one on the new socket.
@@ -336,6 +364,9 @@ impl EndpointInner {
         for connection in state.connections.values() {
             let _ = connection.send(ConnectionEvent::Rebind);
         }
+        drop(state);
+        // Closes the old fd here if nothing else holds it, outside the lock.
+        drop(previous);
         Ok(())
     }
 
@@ -667,17 +698,36 @@ impl Endpoint {
             .set_server_config(server_config.map(Arc::new))
     }
 
-    /// Switches the endpoint, and every connection on it, to `socket`.
+    /// Switch the endpoint, and every connection on it, to `socket`.
     ///
-    /// Datagrams still in flight to the old address may be lost; QUIC
-    /// recovers them. Each connection's peer sees a new path from its next
-    /// packet on, and validates it (PATH_CHALLENGE/RESPONSE) per RFC 9000 §9.
+    /// Each connection moves to a fresh connection ID if the peer issued one,
+    /// and probes the new path right away. The peer validates the new path
+    /// (PATH_CHALLENGE/PATH_RESPONSE, [RFC 9000 §9]). The old socket stops
+    /// receiving immediately, so datagrams still in flight to it are lost and
+    /// recovered by retransmission. It is closed once in-flight sends on it
+    /// finish.
     ///
-    /// The replacement socket's address family must match the endpoint's
-    /// current socket. A mismatch returns an error of kind
-    /// [`io::ErrorKind::InvalidInput`] and leaves the endpoint on its old
-    /// socket. On success the old socket is closed once nothing uses it
-    /// anymore.
+    /// Rebinding is meant for clients, e.g. after a network change. Some
+    /// connections may not survive it:
+    /// - RFC 9000 only lets clients migrate. A rebound server keeps its
+    ///   connections only while its peers can still reach it at the address
+    ///   they know; otherwise they time out.
+    /// - A server that sent the `disable_active_migration` transport parameter
+    ///   drops packets from the new address, so the connection times out.
+    /// - Pending incoming connections and connections to peers that are
+    ///   unreachable from the new address are lost.
+    ///
+    /// # Errors
+    ///
+    /// On error, the endpoint keeps its old socket. Returns an error of kind
+    /// - [`io::ErrorKind::InvalidInput`] if `socket` cannot reach every address
+    ///   the current socket can: its address family differs, or the current
+    ///   socket is dual-stack and `socket` is IPv6-only;
+    /// - [`io::ErrorKind::NotConnected`] if the endpoint is shutting down or
+    ///   its driver has exited after a fatal socket error;
+    /// - any error from configuring `socket` for QUIC.
+    ///
+    /// [RFC 9000 §9]: https://www.rfc-editor.org/rfc/rfc9000#section-9
     pub fn rebind(&self, socket: UdpSocket) -> io::Result<()> {
         self.inner.rebind(socket)
     }
