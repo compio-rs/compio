@@ -53,6 +53,8 @@ bitflags::bitflags! {
         /// See io_uring_enter(2):
         /// <https://man7.org/linux/man-pages/man2/io_uring_enter.2.html>
         const NO_IOWAIT = 1 << 1;
+        /// Ordinary interrupt-driven rings can reap CQEs without entering.
+        const SKIP_EMPTY_ENTER = 1 << 2;
     }
 }
 
@@ -136,6 +138,12 @@ impl Driver {
             DriverFlags::NO_IOWAIT,
             builder.sqpoll_idle.is_none() && inner.params().is_feature_no_iowait(),
         );
+        flags.set(
+            DriverFlags::SKIP_EMPTY_ENTER,
+            !(inner.params().is_setup_sqpoll()
+                || builder.coop_taskrun
+                || (builder.single_issuer && builder.defer_taskrun)),
+        );
 
         Ok(Self {
             inner: ManuallyDrop::new(inner),
@@ -196,6 +204,15 @@ impl Driver {
         } else {
             1
         };
+
+        // Nothing to submit and nothing to wait for: completions are already
+        // in the shared CQ, so `enter` would be a no-op.
+        if want_sqe == 0 && self.flags.contains(DriverFlags::SKIP_EMPTY_ENTER) {
+            let sq = self.inner.submission();
+            if sq.is_empty() && !sq.cq_overflow() && !sq.taskrun() {
+                return Ok(());
+            }
+        }
 
         // Only a wait that can actually sleep is charged as iowait; a zero
         // timeout (the drain calls from `push_raw`/`flush`) returns
@@ -472,9 +489,12 @@ impl Driver {
             self.flags.remove(DriverFlags::NEED_PUSH_NOTIFIER);
         }
 
-        self.submit_auto(timeout, need_wait)?;
+        let res = self.submit_auto(timeout, need_wait);
 
+        // Tasks run after a timed-out poll too, so the driver is awake either
+        // way and their wakes need not write the eventfd.
         self.notifier.set_awake();
+        res?;
         self.poll_entries();
         self.notifier.set_awake();
 
