@@ -232,3 +232,25 @@ impl FileTypeExt for FileType {
         self.0.is_socket()
     }
 }
+
+impl From<std::fs::FileType> for FileType {
+    fn from(value: std::fs::FileType) -> Self {
+        Self(if value.is_file() {
+            FileTypeInner::RegularFile
+        } else if value.is_dir() {
+            FileTypeInner::Directory
+        } else if value.is_symlink() {
+            FileTypeInner::Symlink
+        } else if value.is_fifo() {
+            FileTypeInner::Fifo
+        } else if value.is_socket() {
+            FileTypeInner::Socket
+        } else if value.is_char_device() {
+            FileTypeInner::CharacterDevice
+        } else if value.is_block_device() {
+            FileTypeInner::BlockDevice
+        } else {
+            FileTypeInner::Unknown
+        })
+    }
+}

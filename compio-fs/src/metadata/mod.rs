@@ -254,6 +254,10 @@ impl std::os::unix::prelude::MetadataExt for Metadata {
 pub struct FileType(sys::FileType);
 
 impl FileType {
+    pub(crate) fn from_std(file_type: std::fs::FileType) -> Self {
+        Self(file_type.into())
+    }
+
     /// Tests whether this file type represents a directory.
     pub fn is_dir(&self) -> bool {
         self.0.is_dir()
