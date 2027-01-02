@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0-beta.3](https://github.com/compio-rs/compio/compare/v0.20.0-beta.2...v0.20.0-beta.3) - 2027-01-02
+
+### Added
+
+- *(runtime,fs,process)* implement fixed io ([#1269](https://github.com/compio-rs/compio/pull/1269))
+- *(ws,quic,tls)* [**breaking**] remove deprecated ring ([#1185](https://github.com/compio-rs/compio/pull/1185))
+
+### Changed
+
+- *(io,runtime)* [**breaking**] move runtime-bound IO traits to compio-runtime ([#1267](https://github.com/compio-rs/compio/pull/1267))
+- [**breaking**] blocking pool ([#1201](https://github.com/compio-rs/compio/pull/1201))
+
+### Other
+
+- *(executor,runtime)* [**breaking**] adapt task polling to a target tick duration ([#1199](https://github.com/compio-rs/compio/pull/1199))
+
 ## [0.20.0-beta.2](https://github.com/compio-rs/compio/compare/v0.20.0-beta.1...v0.20.0-beta.2) - 2026-11-29
 
 ### Added

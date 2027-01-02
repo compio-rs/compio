@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0-beta.3](https://github.com/compio-rs/compio/compare/compio-tls-v0.11.0-beta.2...compio-tls-v0.11.0-beta.3) - 2027-01-02
+
+### Added
+
+- *(ws,quic,tls)* [**breaking**] remove deprecated ring ([#1185](https://github.com/compio-rs/compio/pull/1185))
+
+### Fixed
+
+- *(tls)* finish handshake and flush when native/openssl handshake completes immediately ([#1268](https://github.com/compio-rs/compio/pull/1268))
+- *(tls,quic,ws)* ignore deprecated warnings from rustls ([#1182](https://github.com/compio-rs/compio/pull/1182))
+
+### Other
+
+- [feat] two methods are added to expose TlsStream ([#1163](https://github.com/compio-rs/compio/pull/1163))
+
 ## 0.11.0-beta.2 - 2026-11-29
 
 ### Added

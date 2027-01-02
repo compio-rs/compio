@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0-beta.3](https://github.com/compio-rs/compio/compare/compio-buf-v0.9.0-beta.2...compio-buf-v0.9.0-beta.3) - 2027-01-02
+
+### Fixed
+
+- *(buf)* uninit offset ([#1224](https://github.com/compio-rs/compio/pull/1224))
+
+### Other
+
+- *(deps)* update smallvec requirement from 1.13.2 to 2.0.0 ([#1274](https://github.com/compio-rs/compio/pull/1274))
+
 ## 0.9.0-beta.2 - 2026-11-29
 
 ### Changed

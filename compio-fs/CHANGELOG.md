@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0-beta.3](https://github.com/compio-rs/compio/compare/compio-fs-v0.13.0-beta.2...compio-fs-v0.13.0-beta.3) - 2027-01-02
+
+### Added
+
+- *(fs)* add read_dir ([#1284](https://github.com/compio-rs/compio/pull/1284))
+- *(runtime,fs,process)* implement fixed io ([#1269](https://github.com/compio-rs/compio/pull/1269))
+
+### Changed
+
+- *(io,runtime)* [**breaking**] move runtime-bound IO traits to compio-runtime ([#1267](https://github.com/compio-rs/compio/pull/1267))
+
+### Fixed
+
+- *(fs)* handle pre-epoch metadata timestamps ([#1286](https://github.com/compio-rs/compio/pull/1286))
+
 ## 0.13.0-beta.2 - 2026-11-29
 
 ### Fixed
