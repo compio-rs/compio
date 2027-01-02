@@ -16,8 +16,23 @@ inputs:
 runs:
   using: composite
   steps:
+    # The action clones iDroid's HEAD unless `<work-dir>/iDroid` already exists.
+    # iDroid HEAD after b155433e makes the macOS guest's launchd reboot within
+    # seconds of starting, so check out a known-good commit first.
+    - name: Pin iDroid
+      shell: bash
+      env:
+        IDROID_DIR: /tmp/idroid-work/iDroid
+        IDROID_REV: b155433e122dcf66aa7f3595b736d0f039722ed1
+      run: |
+        set -euo pipefail
+        git init -q "$IDROID_DIR"
+        git -C "$IDROID_DIR" fetch -q --depth 1 https://github.com/tiann/iDroid.git "$IDROID_REV"
+        git -C "$IDROID_DIR" checkout -q FETCH_HEAD
+        git -C "$IDROID_DIR" log -1 --format='iDroid %H %s'
     - uses: owngoal-dev/xcodebuild-linux-action-arm64@77bd7c74a290c1eebfb6f4f64ed63a7158b561f1
       with:
+        work-dir: /tmp/idroid-work
         toolchain-extras-asset: ''
         timeout: '3600'
         command: |
