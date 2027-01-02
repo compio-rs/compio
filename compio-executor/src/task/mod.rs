@@ -365,15 +365,23 @@ impl Task {
         }
 
         // If `JoinHandle` is setting the waker remotely, it'll check the state
-        // afterwards and drop the waker. Otherwise, we drop the waker here if
+        // afterwards and drop the waker. Otherwise, we take the waker here if
         // it exists.
         if state.has_waker() && !state.is_setting_waker() {
-            trace!("Dropping waker");
+            trace!("Taking waker");
             crate::panic_guard!();
 
-            header
+            // SAFETY: HAS_WAKER was set, so the slot is initialized, and
+            // `set_dropped` cleared it, so nobody else reads the slot.
+            let waker = header
                 .waker
-                .with_mut(|ptr| unsafe { drop_in_place(ptr.cast::<Waker>()) });
+                .with_mut(|ptr| unsafe { ptr.cast::<Waker>().read() });
+            // `run` has woken the handle of a completed task, and a cancelled
+            // one was cancelled by its handle. Otherwise, the handle still
+            // waits.
+            if state.is_joinable() && !state.is_completed() && !state.is_cancelled() {
+                waker.wake();
+            }
         }
 
         trace!("Completed");
