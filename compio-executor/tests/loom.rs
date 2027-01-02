@@ -279,3 +279,31 @@ fn test_join_while_complete() {
         });
     }
 }
+
+#[test]
+fn test_join_while_clear() {
+    for repoll in [false, true] {
+        loom::model(move || {
+            let exe = Executor::new();
+            let mut handle = exe.spawn(std::future::pending::<()>());
+
+            let joiner = thread::spawn(move || {
+                let mut repoll = repoll;
+                // Wait for a real wake after Pending, which deadlocks if
+                // `clear` loses it. One extra wake registers a waker a second
+                // time.
+                loom::future::block_on(poll_fn(|cx| {
+                    let res = Pin::new(&mut handle).poll(cx);
+                    if repoll && res.is_pending() {
+                        repoll = false;
+                        cx.waker().wake_by_ref();
+                    }
+                    res
+                }))
+            });
+
+            exe.clear();
+            assert!(joiner.join().unwrap().is_err());
+        });
+    }
+}

@@ -483,3 +483,178 @@ fn test_clear_with_spawn_on_drop() {
     exe.clear();
     assert_eq!(exe.num_alive_tasks(), 0);
 }
+
+/// Counts how often it is woken.
+#[derive(Default)]
+struct CountWakes(std::sync::atomic::AtomicUsize);
+
+impl CountWakes {
+    fn get(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl std::task::Wake for CountWakes {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn test_clear_wakes_join_handle() {
+    // Cleared before and after the first poll of the task.
+    for ticks in [0, 1] {
+        let exe = Executor::new();
+        let mut handle = pin!(exe.spawn(std::future::pending::<()>()));
+        for _ in 0..ticks {
+            exe.tick();
+        }
+
+        let wakes = std::sync::Arc::new(CountWakes::default());
+        let waker = Waker::from(wakes.clone());
+        let cx = &mut Context::from_waker(&waker);
+        assert!(handle.as_mut().poll(cx).is_pending());
+
+        exe.clear();
+        assert_eq!(wakes.get(), 1);
+        assert!(matches!(
+            handle.as_mut().poll(cx),
+            Poll::Ready(Err(JoinError::Cancelled))
+        ));
+    }
+}
+
+#[test]
+fn test_clear_wakes_task_of_another_executor() {
+    let cleared = Executor::new();
+    let other = Executor::new();
+
+    let handle = cleared.spawn(std::future::pending::<()>());
+    let result = std::rc::Rc::new(RefCell::new(None));
+    let out = result.clone();
+    other
+        .spawn(async move { *out.borrow_mut() = Some(handle.await) })
+        .detach();
+    cleared.tick();
+    assert!(!other.tick());
+    assert!(result.borrow().is_none());
+
+    cleared.clear();
+    assert!(other.has_task(), "the waiting task was not woken");
+    other.tick();
+    assert!(matches!(*result.borrow(), Some(Err(JoinError::Cancelled))));
+    assert_eq!(other.num_alive_tasks(), 0);
+}
+
+#[test]
+fn test_clear_with_join_handle_in_either_order() {
+    for waiter_first in [false, true] {
+        let exe = Executor::new();
+        let waits = |slot: std::rc::Rc<Cell<Option<JoinHandle<()>>>>| async move {
+            let handle = slot.take().unwrap();
+            let _ = handle.await;
+            unreachable!("the executor was cleared");
+        };
+
+        let slot = std::rc::Rc::new(Cell::new(None));
+        if waiter_first {
+            exe.spawn(waits(slot.clone())).detach();
+            slot.set(Some(exe.spawn(std::future::pending())));
+        } else {
+            slot.set(Some(exe.spawn(std::future::pending())));
+            exe.spawn(waits(slot.clone())).detach();
+        }
+        exe.tick();
+        assert_eq!(exe.num_alive_tasks(), 2);
+
+        exe.clear();
+        assert_eq!(exe.num_alive_tasks(), 0);
+        assert!(!exe.tick());
+    }
+}
+
+#[test]
+fn test_clear_does_not_wake_released_join_handle() {
+    for release in [JoinHandle::detach, drop] {
+        let exe = Executor::new();
+        let mut handle = exe.spawn(std::future::pending::<()>());
+        exe.tick();
+
+        let wakes = std::sync::Arc::new(CountWakes::default());
+        let waker = Waker::from(wakes.clone());
+        let cx = &mut Context::from_waker(&waker);
+        assert!(std::pin::Pin::new(&mut handle).poll(cx).is_pending());
+        release(handle);
+
+        exe.clear();
+        assert_eq!(exe.num_alive_tasks(), 0);
+        assert_eq!(wakes.get(), 0);
+        drop(waker);
+        assert_eq!(
+            std::sync::Arc::strong_count(&wakes),
+            1,
+            "the waker was leaked"
+        );
+    }
+}
+
+#[test]
+fn test_join_waker_can_reenter_cleared_executor() {
+    struct OnWake(fn(&Executor));
+
+    impl std::task::Wake for OnWake {
+        fn wake(self: std::sync::Arc<Self>) {
+            EXE.with(self.0);
+        }
+    }
+
+    std::thread_local! {
+        static WAKES: Cell<usize> = const { Cell::new(0) };
+        static DROPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct CountDrop;
+
+    impl Drop for CountDrop {
+        fn drop(&mut self) {
+            DROPS.set(DROPS.get() + 1);
+        }
+    }
+
+    fn spawn_guarded(exe: &Executor) {
+        WAKES.set(WAKES.get() + 1);
+        let guard = CountDrop;
+        exe.spawn(async move {
+            let _guard = guard;
+            unreachable!("the executor is being cleared");
+        })
+        .detach();
+    }
+
+    let clear_with = |on_wake| {
+        let mut handle = pin!(spawn(std::future::pending::<()>()));
+        // A second task, to have one left when the waker runs.
+        spawn(std::future::pending::<()>()).detach();
+        let waker = Waker::from(std::sync::Arc::new(OnWake(on_wake)));
+        let cx = &mut Context::from_waker(&waker);
+        assert!(handle.as_mut().poll(cx).is_pending());
+        EXE.with(|exe| {
+            exe.tick();
+            exe.clear();
+            assert_eq!(exe.num_alive_tasks(), 0);
+            assert!(!exe.tick());
+        });
+        assert!(matches!(
+            handle.as_mut().poll(cx),
+            Poll::Ready(Err(JoinError::Cancelled))
+        ));
+    };
+
+    clear_with(spawn_guarded);
+    assert_eq!((WAKES.get(), DROPS.get()), (1, 1));
+    clear_with(|exe| {
+        spawn_guarded(exe);
+        exe.clear();
+    });
+    assert_eq!((WAKES.get(), DROPS.get()), (2, 2));
+}
