@@ -19,7 +19,6 @@ type ReadStream = SubmitMultiStream<ReadFactory>;
 
 struct ReadFactory {
     terminal: SharedFd<File>,
-    runtime: Runtime,
 }
 
 impl SubmitMultiFactory for ReadFactory {
@@ -27,9 +26,11 @@ impl SubmitMultiFactory for ReadFactory {
     type Op = ReadOp;
 
     fn create(&mut self) -> io::Result<SubmitMultiManaged<Self::Op, Self::Buffer>> {
-        let pool = self.runtime.buffer_pool()?;
-        let op = ReadMulti::new(self.terminal.clone(), &pool, 0)?;
-        Ok(self.runtime.submit_multi(op).into_managed(pool))
+        Runtime::with_current(|rt| {
+            let pool = rt.buffer_pool()?;
+            let op = ReadMulti::new(self.terminal.clone(), &pool, 0)?;
+            Ok(rt.submit_multi(op).into_managed(pool))
+        })
     }
 }
 
@@ -40,7 +41,7 @@ pub(crate) struct Input {
 impl Input {
     pub(crate) fn new(terminal: SharedFd<File>, runtime: Runtime, _: TermType) -> io::Result<Self> {
         runtime.buffer_pool()?;
-        let factory = ReadFactory { terminal, runtime };
+        let factory = ReadFactory { terminal };
         let stream = SubmitMultiStream::new(factory);
         Ok(Self { stream })
     }

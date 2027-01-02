@@ -230,8 +230,7 @@ impl AsyncReadManaged for Stdin {
 
 impl AsyncReadManaged for &Stdin {
     async fn read_managed(&mut self, len: usize) -> io::Result<Option<BufferRef>> {
-        let runtime = Runtime::current();
-        let buffer_pool = runtime.buffer_pool()?;
+        let buffer_pool = Runtime::with_current(|rt| rt.buffer_pool())?;
         if self.isatty {
             let buf = buffer_pool.pop()?;
             let op = StdIo::new(io::stdin(), buf);
