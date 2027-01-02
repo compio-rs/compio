@@ -33,7 +33,7 @@ const BATCH_SIZE: usize = 32;
 pub async fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
     let path = path.as_ref().to_path_buf();
     let batch = spawn_blocking_named("fs::read_dir", move || {
-        std::fs::read_dir(path).map(Batch::read)
+        std::fs::read_dir(path).map(|dir| Batch::read(Box::new(dir)))
     })
     .await?;
     Ok(ReadDir::new(batch))
@@ -43,11 +43,11 @@ pub async fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
 struct Batch {
     entries: VecDeque<io::Result<DirEntry>>,
     /// `None` at the end of the directory.
-    dir: Option<std::fs::ReadDir>,
+    dir: Option<Box<std::fs::ReadDir>>,
 }
 
 impl Batch {
-    fn read(mut dir: std::fs::ReadDir) -> Self {
+    fn read(mut dir: Box<std::fs::ReadDir>) -> Self {
         let mut entries = VecDeque::with_capacity(BATCH_SIZE);
         while entries.len() < BATCH_SIZE {
             match dir.next() {
@@ -64,7 +64,7 @@ impl Batch {
 
 #[derive(Debug)]
 enum State {
-    Idle(std::fs::ReadDir),
+    Idle(Box<std::fs::ReadDir>),
     Reading(JoinHandle<Batch>),
     Finished,
 }
