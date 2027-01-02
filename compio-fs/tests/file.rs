@@ -58,6 +58,33 @@ async fn metadata() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[compio_macros::test]
+async fn metadata_pre_epoch() {
+    use std::{
+        os::unix::fs::MetadataExt,
+        time::{Duration, UNIX_EPOCH},
+    };
+
+    let file = tempfile();
+    let accessed = UNIX_EPOCH - Duration::from_secs(315_619_200);
+    let modified = UNIX_EPOCH - Duration::from_nanos(500_000_000);
+    file.as_file()
+        .set_times(
+            std::fs::FileTimes::new()
+                .set_accessed(accessed)
+                .set_modified(modified),
+        )
+        .unwrap();
+
+    let meta = compio_fs::metadata(file.path()).await.unwrap();
+    assert_eq!(meta.accessed().unwrap(), accessed);
+    assert_eq!(meta.modified().unwrap(), modified);
+    assert_eq!(meta.atime(), -315_619_200);
+    assert_eq!(meta.mtime(), -1);
+    assert_eq!(meta.mtime_nsec(), 500_000_000);
+}
+
 #[compio_macros::test]
 async fn file_stream() {
     let mut tempfile = tempfile();

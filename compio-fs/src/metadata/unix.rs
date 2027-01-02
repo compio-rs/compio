@@ -58,6 +58,19 @@ pub async fn set_permissions(path: impl AsRef<Path>, perm: Permissions) -> io::R
     .await
 }
 
+fn from_unix_time(secs: i64, nsecs: i64) -> io::Result<SystemTime> {
+    let epoch = SystemTime::UNIX_EPOCH;
+    let time = if secs < 0 {
+        epoch
+            .checked_sub(Duration::from_secs(secs.unsigned_abs()))
+            .and_then(|time| time.checked_add(Duration::from_nanos(nsecs as u64)))
+    } else {
+        epoch.checked_add(Duration::new(secs as u64, nsecs as u32))
+    };
+
+    time.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "timestamp out of range"))
+}
+
 #[derive(Clone)]
 pub struct Metadata(pub(crate) FileAttr);
 
@@ -102,22 +115,16 @@ impl Metadata {
     }
 
     pub fn modified(&self) -> io::Result<SystemTime> {
-        Ok(SystemTime::UNIX_EPOCH
-            + Duration::from_secs(self.0.stat.st_mtime as _)
-            + Duration::from_nanos(self.0.stat.st_mtime_nsec as _))
+        from_unix_time(self.0.stat.st_mtime as _, self.0.stat.st_mtime_nsec as _)
     }
 
     pub fn accessed(&self) -> io::Result<SystemTime> {
-        Ok(SystemTime::UNIX_EPOCH
-            + Duration::from_secs(self.0.stat.st_atime as _)
-            + Duration::from_nanos(self.0.stat.st_atime_nsec as _))
+        from_unix_time(self.0.stat.st_atime as _, self.0.stat.st_atime_nsec as _)
     }
 
     pub fn created(&self) -> io::Result<SystemTime> {
         match self.0.created {
-            Some((secs, nsecs)) => Ok(SystemTime::UNIX_EPOCH
-                + Duration::from_secs(secs as _)
-                + Duration::from_nanos(nsecs as _)),
+            Some((secs, nsecs)) => from_unix_time(secs, nsecs),
             None => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "creation time is not available for the filesystem",
@@ -252,5 +259,22 @@ impl From<std::fs::FileType> for FileType {
         } else {
             FileTypeInner::Unknown
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_time_handles_pre_epoch() {
+        assert_eq!(
+            from_unix_time(-1, 500_000_000).unwrap(),
+            SystemTime::UNIX_EPOCH - Duration::from_nanos(500_000_000)
+        );
+        assert_eq!(
+            from_unix_time(-315_619_200, 0).unwrap(),
+            SystemTime::UNIX_EPOCH - Duration::from_secs(315_619_200)
+        );
     }
 }
