@@ -217,3 +217,57 @@ fn buffer_pool_init_error_deallocates_buffers() {
     assert_eq!(ALLOCATED.load(Ordering::Relaxed), 4);
     assert_eq!(DEALLOCATED.load(Ordering::Relaxed), 4);
 }
+
+#[test]
+fn buffer_pool_size_overflow_returns_invalid_input() {
+    let mut driver = ProactorBuilder::new()
+        .buffer_pool_size(NonZeroU16::new(32769).unwrap())
+        .buffer_pool_buffer_len(64)
+        .build()
+        .unwrap();
+    let err = driver.buffer_pool().unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+}
+
+#[test]
+fn buffer_ref_set_capacity_ignores_oversized_and_zero() {
+    use compio_buf::{IoBuf, IoBufMut, SetLen};
+
+    let mut driver = ProactorBuilder::new()
+        .buffer_pool_size(NonZeroU16::new(2).unwrap())
+        .buffer_pool_buffer_len(128)
+        .build()
+        .unwrap();
+    let pool = driver.buffer_pool().unwrap();
+    let mut buf = pool.take(0).unwrap().unwrap();
+
+    let data = b"test";
+    unsafe {
+        buf.as_uninit()[..data.len()]
+            .copy_from_slice(std::slice::from_raw_parts(data.as_ptr().cast(), data.len()));
+        buf.set_len(data.len());
+    }
+
+    buf.set_capacity(0);
+    assert_eq!(unsafe { buf.as_uninit() }.len(), 128);
+    assert_eq!(buf.as_init(), data);
+
+    buf.set_capacity(64);
+    assert_eq!(unsafe { buf.as_uninit() }.len(), 64);
+    assert_eq!(buf.as_init(), data);
+
+    buf.set_capacity(256);
+    assert_eq!(unsafe { buf.as_uninit() }.len(), 64);
+    assert_eq!(buf.as_init(), data);
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        buf.set_capacity(1usize << 32);
+        assert_eq!(unsafe { buf.as_uninit() }.len(), 64);
+        assert_eq!(buf.as_init(), data);
+
+        buf.set_capacity((1usize << 32) + 16);
+        assert_eq!(unsafe { buf.as_uninit() }.len(), 64);
+        assert_eq!(buf.as_init(), data);
+    }
+}
