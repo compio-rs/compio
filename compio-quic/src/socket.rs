@@ -22,7 +22,7 @@ use quinn_proto::{EcnCodepoint, Transmit};
 #[cfg(windows)]
 use windows_sys::Win32::Networking::WinSock;
 
-use crate::sync::atomic::AtomicBool;
+use crate::sync::{atomic::AtomicBool, mutex_blocking::Mutex, shared::Shared};
 
 /// Metadata for a single buffer filled with bytes received from the network
 ///
@@ -102,7 +102,10 @@ pub(crate) struct Socket {
     max_gro_segments: usize,
     max_gso_segments: usize,
     may_fragment: bool,
-    has_gso_error: AtomicBool,
+    only_v6: bool,
+    // Shared by all clones, like `UdpSocketState` in quinn-udp, so a GSO
+    // failure seen by one sender disables GSO for every user of the socket.
+    has_gso_error: Shared<AtomicBool>,
     #[cfg(freebsd)]
     encode_src_ip_v4: bool,
 }
@@ -214,7 +217,8 @@ impl Socket {
             max_gro_segments,
             max_gso_segments,
             may_fragment,
-            has_gso_error: AtomicBool::new(false),
+            only_v6,
+            has_gso_error: Shared::new(AtomicBool::new(false)),
             #[cfg(freebsd)]
             encode_src_ip_v4,
         })
@@ -228,6 +232,12 @@ impl Socket {
     #[inline]
     pub fn may_fragment(&self) -> bool {
         self.may_fragment
+    }
+
+    /// Whether the socket is IPv6 and refuses IPv4-mapped addresses.
+    #[inline]
+    pub fn only_v6(&self) -> bool {
+        self.only_v6
     }
 
     #[inline]
@@ -486,10 +496,49 @@ impl Clone for Socket {
             may_fragment: self.may_fragment,
             max_gro_segments: self.max_gro_segments,
             max_gso_segments: self.max_gso_segments,
-            has_gso_error: AtomicBool::new(self.has_gso_error.load(Ordering::Relaxed)),
+            only_v6: self.only_v6,
+            has_gso_error: self.has_gso_error.clone(),
             #[cfg(freebsd)]
             encode_src_ip_v4: self.encode_src_ip_v4,
         }
+    }
+}
+
+/// A handle to the endpoint's current socket.
+///
+/// Shared by the endpoint and all of its connections, which take a snapshot
+/// with [`current`](Self::current) and refresh it after a rebind. Snapshots
+/// held by in-flight operations keep the old socket open until they finish,
+/// after which its last reference closes it.
+#[derive(Debug, Clone)]
+pub(crate) struct SocketHandle(Shared<Mutex<Socket>>);
+
+impl SocketHandle {
+    pub(crate) fn new(socket: Socket) -> Self {
+        Self(Shared::new(Mutex::new(socket)))
+    }
+
+    /// Take a snapshot of the current socket.
+    pub(crate) fn current(&self) -> Socket {
+        self.0.lock().clone()
+    }
+
+    /// Replace the current socket, returning the previous one.
+    pub(crate) fn replace(&self, socket: Socket) -> Socket {
+        std::mem::replace(&mut *self.0.lock(), socket)
+    }
+
+    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0.lock().local_addr()
+    }
+
+    /// Close the current socket once every handle and snapshot of it is gone.
+    pub(crate) fn close(self) -> impl Future<Output = io::Result<()>> {
+        let socket = self.current();
+        drop(self);
+        // `UdpSocket::close` waits for all other references to the fd,
+        // including the one inside any remaining handle.
+        socket.close()
     }
 }
 
