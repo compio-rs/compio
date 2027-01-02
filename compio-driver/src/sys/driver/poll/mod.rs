@@ -146,6 +146,32 @@ impl FdQueue {
     }
 }
 
+/// Whether the error returned when registering an fd means that the fd cannot
+/// be monitored for readiness at all, instead of the registration being
+/// transiently or structurally broken.
+///
+/// * `epoll` reports `EPERM` when the target file does not implement `poll`,
+///   which is the case for regular files, directories and `/dev/null`.
+/// * `kqueue` reports `EINVAL` through `EV_ERROR` for unsupported filters (the
+///   `polling` crate forwards it as the registration error).
+/// * Some BSDs report `ENODEV`/`ENOTSUP`/`EOPNOTSUPP` for file types that
+///   cannot be monitored.
+///
+/// Such fds cannot produce readiness events: the kernel treats them as always
+/// ready, and their operations either complete immediately or block (e.g. disk
+/// I/O), which is what the blocking pool is for.
+fn is_not_pollable(e: &io::Error) -> bool {
+    const NOT_POLLABLE: &[i32] = &[
+        libc::EPERM,
+        libc::EINVAL,
+        libc::ENODEV,
+        libc::ENOTSUP,
+        libc::EOPNOTSUPP,
+    ];
+    e.raw_os_error()
+        .is_some_and(|code| NOT_POLLABLE.contains(&code))
+}
+
 /// Low-level driver of polling.
 pub(crate) struct Driver {
     events: Events,
@@ -226,6 +252,15 @@ impl PollState {
             // An existing entry may still be registered with the poller.
             if !registered {
                 registry.remove(&arg.fd);
+                // The `polling` crate may insert the source before the interest
+                // is applied (the kqueue backend adds the fd to its source set
+                // before submitting the changes), so drop it here to keep the
+                // poller in sync with `registry`. The fd is not registered in
+                // the poller otherwise, so the error (e.g. `ENOENT` on epoll)
+                // is expected and ignored.
+                let _ = notify
+                    .poll
+                    .delete(unsafe { BorrowedFd::borrow_raw(arg.fd) });
             }
         }
 
@@ -244,15 +279,20 @@ impl PollState {
     }
 
     /// Remove one interest from the queue.
-    fn remove_one(&mut self, key: &ErasedKey, fd: RawFd) -> io::Result<()> {
+    ///
+    /// Returns whether the operation was waiting on `fd`, i.e. whether the
+    /// interest was actually removed.
+    fn remove_one(&mut self, key: &ErasedKey, fd: RawFd) -> io::Result<bool> {
         let Some(queue) = self.registry.get_mut(&fd) else {
-            return Ok(());
+            return Ok(false);
         };
-        if !queue.remove(key) && queue.is_empty() {
-            return Ok(());
+        let removed = queue.remove(key);
+        if !removed && queue.is_empty() {
+            return Ok(false);
         }
         if !queue.is_empty() {
-            return unsafe { arm(&self.notify.poll, fd, queue, true) };
+            unsafe { arm(&self.notify.poll, fd, queue, true)? };
+            return Ok(removed);
         }
         // Unlike after an event, the registration is still armed.
         match self.poller().delete(unsafe { BorrowedFd::borrow_raw(fd) }) {
@@ -261,7 +301,15 @@ impl PollState {
             res => res?,
         }
         self.registry.remove(&fd);
-        Ok(())
+        Ok(removed)
+    }
+
+    /// Remove the interests of `key` on all the fds in `args`.
+    fn remove_all(&mut self, key: &ErasedKey, args: &[WaitArg]) {
+        for arg in args {
+            // we don't care about cleanup errors
+            let _ = self.remove_one(key, arg.fd);
+        }
     }
 }
 
@@ -275,12 +323,22 @@ impl Driver {
         match op_type {
             None => {}
             Some(OpType::Fd(fds)) => {
+                let mut waiting = false;
                 for fd in fds {
-                    if let Err(e) = self.state.remove_one(&key, fd) {
-                        warn!("failed to deregister fd {fd} of a cancelled op: {e}");
+                    match self.state.remove_one(&key, fd) {
+                        Ok(removed) => waiting |= removed,
+                        Err(e) => {
+                            warn!("failed to deregister fd {fd} of a cancelled op: {e}");
+                            waiting = true;
+                        }
                     }
                 }
-                self.cancelled.push(Entry::new_cancelled(key));
+                // Operations that are executed on the blocking pool have no
+                // interest registered, and cancelling them is a no-op like for
+                // [`Decision::Blocking`] operations.
+                if waiting {
+                    self.cancelled.push(Entry::new_cancelled(key));
+                }
             }
             #[cfg(aio)]
             Some(OpType::Aio(aiocbp)) => {
@@ -295,23 +353,47 @@ impl Driver {
         instrument!(compio_log::Level::TRACE, "push", ?key);
         match { key.borrow().carrier.pre_submit()? } {
             Decision::Wait(args) => {
-                key.borrow()
-                    .extra_mut()
-                    .as_poll_mut()
-                    .set_args(args.clone());
+                let mut registered = false;
+                let mut not_pollable = None;
                 for arg in args.iter().copied() {
                     // SAFETY: fd is from the OpCode.
-                    let res = unsafe { self.state.submit(key.clone(), arg) };
-                    // if submission fails, remove all previously submitted fds.
-                    if let Err(e) = res {
-                        args.into_iter().for_each(|arg| {
-                            // we don't care about cleanup errors
-                            let _ = self.state.remove_one(&key, arg.fd);
-                        });
+                    match unsafe { self.state.submit(key.clone(), arg) } {
+                        Ok(()) => {
+                            registered = true;
+                            trace!("register {:?}", arg);
+                        }
+                        // Keep trying the remaining fds: the fallback below is
+                        // only taken if none of them can be monitored.
+                        Err(e) if is_not_pollable(&e) => {
+                            trace!("fd {} cannot be monitored: {e}", arg.fd);
+                            not_pollable.get_or_insert(e);
+                        }
+                        Err(e) => {
+                            // Any other error is reported as is, after removing
+                            // all previously submitted fds.
+                            self.state.remove_all(&key, &args);
+                            return Poll::Ready(Err(e));
+                        }
+                    }
+                }
+                if let Some(e) = not_pollable {
+                    // Some fds could still wake the operation up, so it must
+                    // not be executed blindly.
+                    if registered {
+                        self.state.remove_all(&key, &args);
                         return Poll::Ready(Err(e));
                     }
-                    trace!("register {:?}", arg);
+                    // None of the fds can be monitored for readiness (e.g. it
+                    // is a regular file or `/dev/null`, which `epoll`/`kqueue`
+                    // refuse to register), so the operation can never be woken
+                    // up. Run it on the blocking pool like a blocking call: it
+                    // either completes immediately or blocks the worker thread,
+                    // which is what a blocking call would do anyway.
+                    trace!("fds cannot be monitored ({e}), run on the blocking pool");
+                    self.push_blocking(key);
+                    return Poll::Pending;
                 }
+                key.borrow().extra_mut().as_poll_mut().set_args(args);
                 Poll::Pending
             }
             Decision::Completed(res) => Poll::Ready(Ok(res)),
