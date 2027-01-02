@@ -36,6 +36,8 @@ pub use compio_task::{JoinError, ResumeUnwind};
 pub use console::SpawnMeta;
 use crossbeam_queue::SegQueue;
 pub use join_handle::JoinHandle;
+#[cfg(compio_sim)]
+pub use queue::pick::{Picker, TaskKey};
 use util::panic_guard;
 
 cfg_select! {

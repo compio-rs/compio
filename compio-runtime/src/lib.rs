@@ -37,6 +37,10 @@ pub mod io;
 #[cfg(feature = "time")]
 pub mod time;
 
+#[cfg(compio_sim)]
+#[cfg_attr(docsrs, doc(cfg(compio_sim)))]
+pub mod sim;
+
 use std::{
     cell::RefCell,
     collections::HashSet,
